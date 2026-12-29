@@ -14,8 +14,9 @@
 <h1 data-i18n="docs_title">API Documentation</h1>
 <p>Base URL: your deployment host. Two auth modes:
 <strong>API key</strong> — <code>Authorization: Bearer YOUR_API_KEY</code> (keys are stored hashed,
-shown once, optionally limited by <em>scopes</em>: <code>risk_check, trust_score, receipts,
-webhooks, rules, cases</code>); and <strong>dashboard session cookie</strong> for account/org endpoints.
+shown once, optionally limited by <em>scopes</em>: <code>read, check, write, admin</code>
+(admin implies all; enforced on every endpoint, denials audit-logged — see
+<code>GET /api/scopes</code>); and <strong>dashboard session cookie</strong> for account/org endpoints.
 Send <code>X-Org-Id: &lt;id&gt;</code> to select the active organization.
 Metered endpoints count against your monthly plan quota; trust-score reads are free.</p>
 
@@ -65,11 +66,20 @@ POST /v1/rules {"type":"thresholds","name":"Strict","enabled":true,
                 "config":{"review_at":50,"block_at":80}}
 POST /v1/rules/{id}/toggle
 POST /v1/rules/{id}/delete</code></pre>
-<p>Types &amp; config: <code>thresholds {review_at, block_at}</code> ·
-<code>allowlist|blocklist {ids:[...]}</code> ·
-<code>velocity {max_checks, window_minutes}</code> ·
-<code>max_amount {amount, currency}</code> ·
-<code>min_trust {min_trust}</code>.</p>
+<p>Types &amp; config (rules v2; most accept <code>action:"block"|"review"</code>):</p>
+<pre><code>thresholds        {review_at, block_at}
+allowlist|blocklist {counterparties:["id", "prefix-*",
+                     {"id":"x","expires_at":"2027-01-01T00:00:00Z"}]}
+counterparty_list {mode:"allow|block", counterparties:[...], action}
+category_cap      {category:"data", max_amount, max_daily_total,
+                   max_monthly_total, action}
+velocity          {max_checks, window_minutes, scope:"counterparty|agent",
+                   max_amount_window, max_amount_per_day,
+                   max_distinct_counterparties_per_day, action}
+max_amount        {limit}
+min_trust         {score}</code></pre>
+<p>Allowlist only lowers risk — it never overrides a hard block. Expired list
+entries never match. Category totals count checked volume (UTC day/month).</p>
 
 <h2>Review cases</h2>
 <pre><code>GET  /v1/cases?status=open
@@ -84,6 +94,13 @@ POST /v1/cases/{id}/resolve {"action":"approve | reject","notes":"..."}</code></
    "by_day":[{"day":"2026-12-29","checks":0,"allow":0,"review":0,"block":0}],
    "risk_distribution":[{"bucket":"0-20","count":0}],
    "top_counterparties":[{"counterparty_id":"...","checks":0,"blocks":0,"avg_risk":0}]}
+GET /v1/analytics/usage?days=30
+→ {"series":[{"day":"...","checks":0,"allow":0,"review":0,"block":0,
+              "avg_risk":0,"metered_calls":0}],   (zero-filled, chart-ready)
+   "by_endpoint":[...],"by_category":[...],"top_agents":[...],
+   "quota":{"plan":"growth","used_this_month":0,"monthly_limit":75000,
+            "remaining":0,"pct_used":0.0,"projected_month_end":0,
+            "projection_basis":"linear estimate … not a bill"}}
 GET /v1/audit → {"audit":[{"id":1,"action":"...","details":{},"created_at":"...","email":"..."}]}
 GET /v1/export?format=csv|json&amp;type=checks|cases|audit   (file download)</code></pre>
 
@@ -98,7 +115,12 @@ POST /v1/integrations {"provider":"webhook","config":{"url":"https://…"}}
 
 POST /v1/webhooks {"url":"https://your.app/hook","events":["risk_check.completed"]}
 → {"id":1,"secret":"whsec_..."}
-Verify header X-Mithaq-Signature = HMAC-SHA256(secret, raw_body)</code></pre>
+Verify header X-Mithaq-Signature = HMAC-SHA256(secret, raw_body)
+Headers also carry X-Mithaq-Delivery-Id and X-Mithaq-Attempt.
+Failed deliveries retry with exponential backoff (default 5 attempts,
+60s base, capped 1h; WEBHOOK_* env). Delivery log:
+GET  /v1/webhooks/deliveries?status=pending_retry&amp;webhook_id=1
+POST /v1/webhooks/deliveries/{id}/retry   (manual re-drive)</code></pre>
 
 <h2>Account, organizations &amp; team</h2>
 <pre><code>POST /auth/signup {"email":"...","password":"..."}   → session cookie + first API key
@@ -109,7 +131,7 @@ GET  /auth/me → {"email":"...","plan":"free","billing_status":"...","billing_m
   "onboarding":{"steps":{"create_key":true},"completed":false}}
 POST /orgs {"name":"Acme Agents"}
 GET  /orgs/{id}/members → {"members":[...],"invitations":[...]}
-POST /orgs/{id}/invite {"email":"...","role":"admin|member|viewer"}
+POST /orgs/{id}/invite {"email":"...","role":"admin|analyst|viewer"}
   → {"invite_token":"...","accept_url":"https://…/dashboard?invite=..."}
 POST /invitations/accept {"token":"..."}
 POST /orgs/{id}/members/{user_id}/role {"role":"admin"}
@@ -118,8 +140,8 @@ POST /v1/onboarding {"step":"create_key","done":true}</code></pre>
 
 <h2>API keys</h2>
 <pre><code>GET  /dashboard/keys → {"keys":[{"id":1,"name":"prod","prefix":"mv_live_ab",
-  "scopes":["risk_check"],"org_id":1,"revoked":false,"created_at":"..."}]}
-POST /dashboard/keys {"name":"prod","scopes":["risk_check","trust_score"]}
+  "scopes":["read","check"],"org_id":1,"revoked":false,"created_at":"..."}]}
+POST /dashboard/keys {"name":"prod","scopes":["read","check"]}
   → {"api_key":"mv_live_..."}   (shown once)
 POST /dashboard/keys/rotate {"id":1} → {"api_key":"mv_live_..."} (old secret dies)
 POST /dashboard/keys/revoke {"id":1}</code></pre>
@@ -135,8 +157,11 @@ GET  /billing/invoices → {"invoices":[...]}</code></pre>
 say so (<code>billing_mode:"mock"</code>).</p>
 
 <h2>Status &amp; admin</h2>
-<pre><code>GET /api/status → {"status":"ok","version":"...","uptime_s":0,"db":"ok",
-  "billing_mode":"mock","checks_total":0,"orgs":0}     (public; see /status)
+<pre><code>GET /api/status → {"status":"ok","version":"3.0.0","uptime_s":0,"db":"ok",
+  "db_backend":"sqlite","components":{...},"history_90d":[...],
+  "incidents":[],"billing_mode":"mock",...}          (public; see /status)
+  History is self-recorded 1-minute heartbeats since v3 deployment;
+  earlier days are null (no data), never invented uptime.
 GET  /admin/stats · GET /admin/orgs                    (header X-Admin-Token)
 POST /admin/orgs/{id}/plan {"plan":"growth"}           (header X-Admin-Token)</code></pre>
 

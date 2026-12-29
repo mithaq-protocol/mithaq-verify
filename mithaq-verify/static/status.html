@@ -15,6 +15,10 @@
 <div class="card"><div id="statusBox"><div class="empty" data-i18n="loading">Loading…</div></div>
 <p><button class="btn outline small" onclick="pollStatus()" data-i18n="refresh">Refresh</button></p>
 <p class="muted">GET /api/status · auto-refresh 15s</p></div>
+<div class="card"><h3 data-i18n="components">Components</h3><div id="statusComponents"></div></div>
+<div class="card"><h3 data-i18n="history_90d">Last 90 days (self-recorded heartbeats)</h3>
+<div id="statusHistory" class="history-bars"></div>
+<p class="muted" id="statusHistoryNote"></p></div>
 </main>
 <footer><span data-i18n="footer_note"></span></footer>
 <div id="toast" role="status"></div>

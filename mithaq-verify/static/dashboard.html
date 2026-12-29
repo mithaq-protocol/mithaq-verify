@@ -72,6 +72,11 @@
         <canvas class="chart small" id="chartRisk"></canvas></div>
       <div class="card"><h3 data-i18n="top_counterparties">Top counterparties</h3>
         <div id="topCounterparties"></div></div>
+      <div class="card"><h3 data-i18n="usage_by_day">Metered usage by day</h3>
+        <canvas class="chart small" id="chartUsage"></canvas>
+        <p class="muted" id="quotaInfo"></p></div>
+      <div class="card"><h3 data-i18n="by_category">Checks by category</h3>
+        <div id="byCategory"></div></div>
     </div>
     <div class="grid">
       <div class="card"><h3 data-i18n="plan">Plan</h3><div class="stat" id="planName">-</div>
@@ -108,6 +113,8 @@
           <option value="allowlist" data-i18n="allowlist">Allowlist</option>
           <option value="blocklist" data-i18n="blocklist">Blocklist</option>
           <option value="velocity" data-i18n="velocity">Velocity</option>
+          <option value="category_cap" data-i18n="category_cap">Category cap</option>
+          <option value="counterparty_list" data-i18n="counterparty_list">Counterparty list</option>
           <option value="max_amount" data-i18n="max_amount">Max amount</option>
           <option value="min_trust" data-i18n="min_trust">Min trust</option>
         </select>
@@ -129,7 +136,7 @@
         <label data-i18n="email">Email</label><input id="inviteEmail" type="email">
         <label data-i18n="role">Role</label>
         <select id="inviteRole"><option value="admin" data-i18n="admin">Admin</option>
-          <option value="member" selected data-i18n="member">Member</option>
+          <option value="analyst" selected data-i18n="analyst">Analyst</option>
           <option value="viewer" data-i18n="viewer">Viewer</option></select>
         <button class="btn" onclick="inviteMember()" data-i18n="invite">Invite</button>
         <div id="inviteOut"></div></div>
@@ -188,6 +195,9 @@
       <div class="card"><h3 data-i18n="alerts_title">Alerts</h3><div id="alertsList"></div></div>
     </div>
     <div class="card"><h3 data-i18n="alert_events">Recent alert events</h3><div id="alertEvents"></div></div>
+    <div class="card"><h3 data-i18n="webhook_deliveries">Webhook delivery log</h3>
+      <p class="muted" data-i18n="webhook_deliveries_p"></p>
+      <div id="webhookDeliveries"></div></div>
   </section>
 
   <!-- Audit -->

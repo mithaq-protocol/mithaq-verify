@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Mithaq Verify SaaS v2 — Trust Check API for AI agents.
-Multi-tenant orgs, roles, risk rules, cases, analytics, alerts,
-integrations, scoped keys, audit, export, billing. Stdlib + SQLite.
+"""Mithaq Verify SaaS v3 — Trust Check API for AI agents.
+Multi-tenant orgs, roles, risk rules v2, cases, usage analytics, alerts,
+integrations, scoped keys (enforced on every endpoint), audit, export,
+billing, webhook retries with backoff + delivery log, status page data.
+Data layer (datalayer.py): SQLite by default, Postgres via DATABASE_URL.
 Honest: evidence-only trust scores (null without evidence); mock billing
 labelled until Stripe env keys exist. No fake customers/revenue.
 """
-import csv, hashlib, hmac, io, ipaddress, json, math, os, re, secrets
-import smtplib, socket, sqlite3, threading, time
+import calendar, csv, hashlib, hmac, io, ipaddress, json, math, os, re, secrets
+import smtplib, socket, threading, time
 import urllib.request, urllib.error, urllib.parse
 from datetime import datetime, timezone, timedelta
 from email.message import EmailMessage
@@ -16,7 +18,9 @@ from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-DB_PATH = Path(os.environ.get("MITHAQ_VERIFY_DB", ROOT / "mithaq_verify.db"))
+import datalayer  # noqa: E402  (DATABASE_URL -> Postgres, else SQLite)
+DB_BACKEND, DB_TARGET = datalayer.BACKEND, datalayer.TARGET
+DB_PATH = Path(DB_TARGET) if DB_BACKEND == "sqlite" else None
 PORT = int(os.environ.get("PORT", "8787"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
@@ -30,7 +34,7 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASS = os.environ.get("SMTP_PASS", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER)
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 STARTED_AT = time.time()
 PLANS = {
  "free": {"price_usd":0,"monthly_checks":100,"rate_per_min":30,"webhooks":1,"seats":2,"rules":3},
@@ -42,35 +46,28 @@ METERED = {"/v1/risk-check", "/v1/verify-receipt"}
 ROLES = {"viewer":1,"analyst":2,"admin":3,"owner":4}
 SCOPES = {"read","check","write","admin"}
 ONBOARDING_STEPS = ["create_org","create_key","first_check","invite_team","set_rule","connect_webhook","choose_plan"]
-RULE_TYPES = {"thresholds","allowlist","blocklist","velocity","max_amount","min_trust"}
+RULE_TYPES = {"thresholds","allowlist","blocklist","velocity","max_amount","min_trust",
+              "category_cap","counterparty_list"}
+# Webhook retry policy (env-tunable; tests set base=0 for determinism)
+WEBHOOK_MAX_ATTEMPTS = max(1, int(os.environ.get("WEBHOOK_MAX_ATTEMPTS", "5")))
+WEBHOOK_RETRY_BASE_S = float(os.environ.get("WEBHOOK_RETRY_BASE_S", "60"))
+WEBHOOK_RETRY_MAX_S = float(os.environ.get("WEBHOOK_RETRY_MAX_S", "3600"))
+# Scope required per endpoint family. `admin` scope implies all others.
+# Sessions (dashboard cookie) carry all scopes; API keys only their own.
+SCOPE_MATRIX = {
+ "read":  "GET lists/details: rules, cases, checks, analytics, audit, export, trust-score, members, invoices, webhook delivery log",
+ "check": "POST /v1/risk-check and /v1/verify-receipt (metered)",
+ "write": "Create/update: agents, evidence, receipts, rules, cases resolve, alerts, integrations, onboarding, webhooks, manual delivery retry",
+ "admin": "Keys, team invite/role/remove, org creation, billing checkout/portal (implies read+check+write)",
+}
 
 def now_iso(): return datetime.now(timezone.utc).isoformat()
 def sha256_hex(s): return hashlib.sha256(str(s).encode()).hexdigest()
 def canonical_json(o): return json.dumps(o,sort_keys=True,separators=(",",":"),ensure_ascii=False)
 def is_number(v): return isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)
 
-import queue as _queue
-_pool=_queue.Queue(maxsize=32); _pool_lock=threading.Lock(); _pool_created=[0]
-class _PooledConn(sqlite3.Connection):
-    def close(self):
-        try:
-            self.rollback()
-        except Exception: pass
-        try: _pool.put_nowait(self)
-        except _queue.Full: sqlite3.Connection.close(self)
 def db():
-    try: return _pool.get_nowait()
-    except _queue.Empty: pass
-    with _pool_lock:
-        if _pool_created[0]>=32:
-            return _pool.get(timeout=10)
-        _pool_created[0]+=1
-    c=sqlite3.connect(DB_PATH,timeout=10,factory=_PooledConn,check_same_thread=False)
-    c.row_factory=sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA synchronous=NORMAL")
-    c.execute("PRAGMA busy_timeout=5000"); c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA cache_size=-8000")
-    return c
+    return datalayer.connect()
 WRITE_LOCK=threading.Lock()  # fair in-process writer queue beats SQLite busy-retry storms
 
 SCHEMA = """
@@ -95,6 +92,7 @@ CREATE TABLE IF NOT EXISTS alert_events(id INTEGER PRIMARY KEY,org_id INTEGER,al
 CREATE TABLE IF NOT EXISTS integrations(id INTEGER PRIMARY KEY,org_id INTEGER NOT NULL,provider TEXT NOT NULL,config TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL,UNIQUE(org_id,provider));
 CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY,org_id INTEGER NOT NULL,plan TEXT NOT NULL,amount_usd REAL NOT NULL,status TEXT NOT NULL,period TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS onboarding(org_id INTEGER NOT NULL,step TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,PRIMARY KEY(org_id,step));
+CREATE TABLE IF NOT EXISTS status_pings(id INTEGER PRIMARY KEY,ok INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_usage_org_month ON usage(org_id,month);
 CREATE INDEX IF NOT EXISTS idx_evidence_agent ON evidence(agent_id);
 CREATE INDEX IF NOT EXISTS idx_checks_org_created ON checks(org_id,created_at);
@@ -108,6 +106,9 @@ MIGRATIONS = {
  "agents":[("org_id","INTEGER")],"evidence":[("org_id","INTEGER")],
  "receipts":[("org_id","INTEGER")],"usage":[("org_id","INTEGER")],
  "audit":[("org_id","INTEGER")],"webhooks":[("org_id","INTEGER")],
+ "webhook_deliveries":[("attempts","INTEGER NOT NULL DEFAULT 1"),
+   ("next_retry_at","REAL"),("last_error","TEXT"),
+   ("payload","TEXT NOT NULL DEFAULT ''"),("updated_at","TEXT")],
 }
 def slugify(name):
     s=re.sub(r"[^a-z0-9]+","-",str(name).lower()).strip("-") or "org"
@@ -126,7 +127,7 @@ def init_db():
     try:
         conn.executescript(SCHEMA)
         for table,cols in MIGRATIONS.items():
-            existing={r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            existing=conn.table_columns(table)
             for col,ddl in cols:
                 if col not in existing: conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
         for u in conn.execute("SELECT u.* FROM users u WHERE NOT EXISTS (SELECT 1 FROM memberships m WHERE m.user_id=u.id)").fetchall():
@@ -171,6 +172,30 @@ def trust_score(conn,agent_id):
     score=round(100*(succ+2)/(succ+fail+4))
     level="high" if score>=80 else "medium" if score>=55 else "low" if score>=35 else "critical"
     return {**base,"trust_score":score,"level":level}
+
+
+def _entry_expired(entry):
+    exp = entry.get("expires_at") if isinstance(entry, dict) else None
+    if not exp: return False
+    try:
+        if is_number(exp): return exp < time.time()
+        dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+        if dt.tzinfo is None: dt = dt.replace(tzinfo=timezone.utc)
+        return dt < datetime.now(timezone.utc)
+    except ValueError:
+        return False
+def match_counterparty_list(cfg, counterparty_id):
+    """v2 list matching: entries are ids, {"id":…, "expires_at":…} objects,
+    or prefix patterns ending in '*'. Expired entries never match."""
+    entries = cfg.get("counterparties") or cfg.get("entries") or []
+    if not isinstance(entries, list): return False
+    for e in entries:
+        if _entry_expired(e): continue
+        pat = str(e.get("id", "")) if isinstance(e, dict) else str(e)
+        if not pat: continue
+        if pat.endswith("*") and counterparty_id.startswith(pat[:-1]): return True
+        if pat == counterparty_id: return True
+    return False
 
 def risk_check(conn,body,org_id=None):
     agent_id=str(body.get("agent_id","")).strip()[:128]
@@ -220,36 +245,94 @@ def risk_check(conn,body,org_id=None):
         risk+=8; reasons.append({"code":"medium_amount_unproven","detail":"Medium amount with unproven counterparty"})
     risk=max(0,min(100,risk))
     review_at,block_at=45,75
-    # ---- custom per-org rules engine
+    review_floor=False  # a soft rule (action="review") forces at least review
+    # ---- custom per-org rules engine (v2)
     applied=[]
+    def rule_hit(rule,code,detail,cfg):
+        nonlocal hard,review_floor
+        reasons.append({"code":code,"detail":f"Rule '{rule['name']}': {detail}"})
+        if str(cfg.get("action","block")).lower()=="review": review_floor=True
+        else: hard=True
+        if rule["name"] not in applied: applied.append(rule["name"])
     if org_id:
         for rule in conn.execute("SELECT * FROM rules WHERE org_id=? AND enabled=1 ORDER BY priority,id",(org_id,)):
             try: cfg=json.loads(rule["config"] or "{}")
             except Exception: cfg={}
+            if not isinstance(cfg,dict): cfg={}
             t=rule["type"]
             if t=="thresholds":
                 if is_number(cfg.get("review_at")): review_at=max(0,min(100,cfg["review_at"]))
                 if is_number(cfg.get("block_at")): block_at=max(0,min(100,cfg["block_at"]))
                 applied.append(rule["name"])
-            elif t=="blocklist" and counterparty_id in (cfg.get("counterparties") or []):
-                reasons.append({"code":"org_blocklist","detail":f"Rule '{rule['name']}': counterparty blocklisted"}); hard=True; applied.append(rule["name"])
-            elif t=="allowlist" and counterparty_id in (cfg.get("counterparties") or []):
-                risk=max(0,risk-40); reasons.append({"code":"org_allowlist","detail":f"Rule '{rule['name']}': counterparty allowlisted"}); applied.append(rule["name"])
+            elif t in ("blocklist","allowlist","counterparty_list"):
+                mode=cfg.get("mode") or ("block" if t=="blocklist" else "allow")
+                if match_counterparty_list(cfg,counterparty_id):
+                    if mode=="block":
+                        rule_hit(rule,"org_blocklist","counterparty blocklisted",cfg)
+                    else:
+                        # Allowlist only lowers risk; it never overrides a hard
+                        # block from mandate/other rules.
+                        red=cfg.get("risk_reduction")
+                        risk=max(0,risk-(red if is_number(red) else 40))
+                        reasons.append({"code":"org_allowlist","detail":f"Rule '{rule['name']}': counterparty allowlisted"})
+                        applied.append(rule["name"])
             elif t=="max_amount" and is_number(cfg.get("limit")) and amount>cfg["limit"]:
-                reasons.append({"code":"org_max_amount","detail":f"Rule '{rule['name']}': amount over {cfg['limit']}"}); hard=True; applied.append(rule["name"])
+                rule_hit(rule,"org_max_amount",f"amount over {cfg['limit']}",cfg)
             elif t=="min_trust" and is_number(cfg.get("score")) and (cp["trust_score"] is None or cp["trust_score"]<cfg["score"]):
-                reasons.append({"code":"org_min_trust","detail":f"Rule '{rule['name']}': trust below {cfg['score']}"}); hard=True; applied.append(rule["name"])
+                rule_hit(rule,"org_min_trust",f"trust below {cfg['score']}",cfg)
+            elif t=="category_cap":
+                cats=cfg.get("categories") or ([cfg["category"]] if cfg.get("category") else None)
+                if cats is None or (category and category in cats):
+                    label=category or "uncategorized"
+                    if is_number(cfg.get("max_amount")) and amount>cfg["max_amount"]:
+                        rule_hit(rule,"category_cap",f"category '{label}' single amount over cap {cfg['max_amount']}",cfg)
+                    now=datetime.now(timezone.utc)
+                    for key,code,since in (
+                        ("max_daily_total","category_daily_cap_exceeded",
+                         now.replace(hour=0,minute=0,second=0,microsecond=0)),
+                        ("max_monthly_total","category_monthly_cap_exceeded",
+                         now.replace(day=1,hour=0,minute=0,second=0,microsecond=0))):
+                        if is_number(cfg.get(key)):
+                            tot=conn.execute(
+                              "SELECT COALESCE(SUM(amount),0) s FROM checks WHERE org_id=? AND category=? AND created_at>=?",
+                              (org_id,category,since.isoformat())).fetchone()["s"]
+                            if tot+amount>cfg[key]:
+                                rule_hit(rule,code,f"category '{label}' total {tot}+{amount} over cap {cfg[key]}",cfg)
             elif t=="velocity":
-                since=(datetime.now(timezone.utc)-timedelta(hours=1)).isoformat()
-                cnt=conn.execute("SELECT COUNT(*) c FROM checks WHERE org_id=? AND counterparty_id=? AND created_at>=?",(org_id,counterparty_id,since)).fetchone()["c"]
-                day=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
-                tot=conn.execute("SELECT COALESCE(SUM(amount),0) s FROM checks WHERE org_id=? AND counterparty_id=? AND created_at>=?",(org_id,counterparty_id,day)).fetchone()["s"]
-                if is_number(cfg.get("max_checks_per_hour")) and cnt>=cfg["max_checks_per_hour"]:
-                    reasons.append({"code":"velocity_checks","detail":f"Rule '{rule['name']}': {cnt} checks/hour to counterparty"}); hard=True; applied.append(rule["name"])
-                if is_number(cfg.get("max_amount_per_day")) and tot+amount>cfg["max_amount_per_day"]:
-                    reasons.append({"code":"velocity_amount","detail":f"Rule '{rule['name']}': daily amount velocity exceeded"}); hard=True; applied.append(rule["name"])
+                window_min=cfg.get("window_minutes")
+                window_min=window_min if is_number(window_min) and window_min>0 else 60
+                scope_col="agent_id" if cfg.get("scope")=="agent" else "counterparty_id"
+                scope_val=agent_id if scope_col=="agent_id" else counterparty_id
+                since=(datetime.now(timezone.utc)-timedelta(minutes=window_min)).isoformat()
+                row=conn.execute(
+                  f"SELECT COUNT(*) c,COALESCE(SUM(amount),0) s FROM checks WHERE org_id=? AND {scope_col}=? AND created_at>=?",
+                  (org_id,scope_val,since)).fetchone()
+                max_checks=cfg.get("max_checks",cfg.get("max_checks_per_hour"))
+                if is_number(max_checks) and row["c"]>=max_checks:
+                    rule_hit(rule,"velocity_checks",
+                             f"{row['c']} checks/{int(window_min)}min for {scope_col} (cap {max_checks})",cfg)
+                if is_number(cfg.get("max_amount_window")) and row["s"]+amount>cfg["max_amount_window"]:
+                    rule_hit(rule,"velocity_window_amount",
+                             f"amount velocity {row['s']}+{amount} over cap {cfg['max_amount_window']} per {int(window_min)}min",cfg)
+                if is_number(cfg.get("max_amount_per_day")):
+                    day=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+                    tot=conn.execute("SELECT COALESCE(SUM(amount),0) s FROM checks WHERE org_id=? AND counterparty_id=? AND created_at>=?",(org_id,counterparty_id,day)).fetchone()["s"]
+                    if tot+amount>cfg["max_amount_per_day"]:
+                        rule_hit(rule,"velocity_amount","daily amount velocity exceeded",cfg)
+                if is_number(cfg.get("max_distinct_counterparties_per_day")):
+                    day=(datetime.now(timezone.utc)-timedelta(days=1)).isoformat()
+                    distinct=conn.execute(
+                      "SELECT COUNT(DISTINCT counterparty_id) c FROM checks WHERE org_id=? AND agent_id=? AND created_at>=?",
+                      (org_id,agent_id,day)).fetchone()["c"]
+                    seen=conn.execute(
+                      "SELECT 1 FROM checks WHERE org_id=? AND agent_id=? AND counterparty_id=? AND created_at>=? LIMIT 1",
+                      (org_id,agent_id,counterparty_id,day)).fetchone()
+                    if not seen and distinct>=cfg["max_distinct_counterparties_per_day"]:
+                        rule_hit(rule,"velocity_distinct_counterparties",
+                                 f"agent already checked {distinct} distinct counterparties/24h (cap {cfg['max_distinct_counterparties_per_day']})",cfg)
+    risk=max(0,min(100,risk))
     if hard or risk>=block_at: decision="block"
-    elif risk>=review_at: decision="review"
+    elif review_floor or risk>=review_at: decision="review"
     else: decision="allow"
     if decision=="allow" and not reasons:
         reasons.append({"code":"evidence_ok","detail":"Counterparty evidence and mandate checks passed"})
@@ -257,7 +340,7 @@ def risk_check(conn,body,org_id=None):
       "agent_id":agent_id,"counterparty_id":counterparty_id,"amount":amount,
       "currency":str(body.get("currency","USD"))[:8],"category":category,
       "reasons":reasons,"rules_applied":applied,"checked_at":now_iso(),
-      "engine":"mithaq-verify/2.0 evidence-based+org-rules"},None
+      "engine":"mithaq-verify/3.0 evidence-based+org-rules-v2"},None
 
 def verify_receipt(conn,body,org_id=None):
     receipt=body.get("receipt") or body
@@ -396,20 +479,104 @@ def deliver_http(url,body,headers=None):
     req=urllib.request.Request(url,data=body,method="POST",
         headers={"Content-Type":"application/json",**(headers or {})})
     with urllib.request.urlopen(req,timeout=5) as resp: return f"http_{resp.status}"
+def webhook_backoff_s(attempt):
+    """Exponential backoff after failed attempt N (1-based), capped."""
+    return min(WEBHOOK_RETRY_MAX_S, WEBHOOK_RETRY_BASE_S * (2 ** max(0, attempt - 1)))
+def _attempt_delivery(url,body,secret,delivery_id,attempt):
+    """One delivery attempt. Returns (status, error_or_None, retryable).
+    mock:// URLs are an explicit test hook: mock://fail always fails
+    (retryable), any other mock:// is skipped without network traffic."""
+    if url.startswith("mock://fail"):
+        return "error:SimulatedFailure","simulated failure (mock://fail test hook)",True
+    if url.startswith("mock://"):
+        return "skipped_mock",None,False
+    if not url_is_public_https(url):
+        return "blocked_ssrf_guard","target is not a public https URL",False
+    sig=hmac.new(secret.encode(),body,hashlib.sha256).hexdigest()
+    try:
+        status=deliver_http(url,body,{"X-Mithaq-Signature":sig,
+            "X-Mithaq-Delivery-Id":str(delivery_id),
+            "X-Mithaq-Attempt":str(attempt)})
+        code=int(status.split("_",1)[1])
+        if code>=400: return status,f"receiver returned HTTP {code}",True
+        return status,None,False
+    except Exception as e:
+        return f"error:{type(e).__name__}",str(e)[:300],True
 def fire_webhooks(conn,org_id,event,payload):
+    """Attempt 1 immediately; failures are queued for backoff retries and
+    every attempt is recorded in webhook_deliveries (the delivery log)."""
     hooks=conn.execute("SELECT * FROM webhooks WHERE org_id=? AND active=1",(org_id,)).fetchall() if org_id else []
     for h in hooks:
         events=json.loads(h["events"] or "[]")
         if events and event not in events: continue
-        body=canonical_json({"event":event,"data":payload}).encode()
-        sig=hmac.new(h["secret"].encode(),body,hashlib.sha256).hexdigest()
-        if h["url"].startswith("mock://"): status="skipped_mock"
-        elif not url_is_public_https(h["url"]): status="blocked_ssrf_guard"
+        body=canonical_json({"event":event,"data":payload})
+        cur=conn.execute(
+          "INSERT INTO webhook_deliveries(webhook_id,event,status,attempts,payload,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+          (h["id"],event,"pending",1,body,now_iso(),now_iso()))
+        did=cur.lastrowid
+        status,error,retryable=_attempt_delivery(h["url"],body.encode(),h["secret"],did,1)
+        if retryable and WEBHOOK_MAX_ATTEMPTS>1:
+            conn.execute(
+              "UPDATE webhook_deliveries SET status='pending_retry',last_error=?,next_retry_at=?,updated_at=? WHERE id=?",
+              (error or status,time.time()+webhook_backoff_s(1),now_iso(),did))
         else:
-            try: status=deliver_http(h["url"],body,{"X-Mithaq-Signature":sig})
-            except Exception as e: status=f"error:{type(e).__name__}"
-        conn.execute("INSERT INTO webhook_deliveries(webhook_id,event,status,created_at) VALUES(?,?,?,?)",
-                     (h["id"],event,status,now_iso()))
+            final="failed" if retryable else status
+            conn.execute(
+              "UPDATE webhook_deliveries SET status=?,last_error=?,next_retry_at=NULL,updated_at=? WHERE id=?",
+              (final,error,now_iso(),did))
+def process_due_webhook_retries(conn=None,now=None,limit=50):
+    """Deliver due retries. Returns number processed. Safe to call from the
+    background worker or tests (inject `now` for determinism)."""
+    own=conn is None
+    conn=conn or db()
+    now=time.time() if now is None else now
+    processed=0
+    try:
+        rows=conn.execute(
+          "SELECT d.*,w.url,w.secret,w.active FROM webhook_deliveries d "
+          "JOIN webhooks w ON w.id=d.webhook_id "
+          "WHERE d.status='pending_retry' AND d.next_retry_at IS NOT NULL AND d.next_retry_at<=? "
+          "ORDER BY d.next_retry_at LIMIT ?",(now,limit)).fetchall()
+        for d in rows:
+            attempt=(d["attempts"] or 1)+1
+            if not d["active"]:
+                conn.execute("UPDATE webhook_deliveries SET status='cancelled_inactive',next_retry_at=NULL,updated_at=? WHERE id=?",
+                             (now_iso(),d["id"])); processed+=1; continue
+            status,error,retryable=_attempt_delivery(
+                d["url"],(d["payload"] or "").encode(),d["secret"],d["id"],attempt)
+            if retryable and attempt<WEBHOOK_MAX_ATTEMPTS:
+                conn.execute(
+                  "UPDATE webhook_deliveries SET status='pending_retry',attempts=?,last_error=?,next_retry_at=?,updated_at=? WHERE id=?",
+                  (attempt,error or status,now+webhook_backoff_s(attempt),now_iso(),d["id"]))
+            else:
+                final="failed" if retryable else status
+                conn.execute(
+                  "UPDATE webhook_deliveries SET status=?,attempts=?,last_error=?,next_retry_at=NULL,updated_at=? WHERE id=?",
+                  (final,attempt,error,now_iso(),d["id"]))
+            processed+=1
+        conn.commit()
+        return processed
+    finally:
+        if own: conn.close()
+def _background_worker():
+    """Retry due webhooks + record an honest status heartbeat each minute.
+    Heartbeats only exist from when v3 actually runs — no backfilled uptime."""
+    last_ping=0.0
+    while True:
+        try:
+            process_due_webhook_retries()
+            if time.time()-last_ping>=60:
+                conn=db()
+                try:
+                    conn.execute("INSERT INTO status_pings(ok,created_at) VALUES(1,?)",(now_iso(),))
+                    conn.execute("DELETE FROM status_pings WHERE created_at<?",
+                                 ((datetime.now(timezone.utc)-timedelta(days=120)).isoformat(),))
+                    conn.commit()
+                finally: conn.close()
+                last_ping=time.time()
+        except Exception:
+            pass
+        time.sleep(15)
 def fire_alerts(conn,org_id,event,payload):
     if not org_id: return
     for a in conn.execute("SELECT * FROM alerts WHERE org_id=? AND active=1",(org_id,)).fetchall():
@@ -451,9 +618,22 @@ INTEGRATION_RECIPES=[
   "example":{"channel":"email","target":"ops@company.com","events":["risk_check.blocked"]}},
 ]
 
+def _zero_fill_days(rows,days,fields):
+    """Chart-ready daily series: every day in range present, zeros filled."""
+    by={r["day"]:r for r in rows}
+    today=datetime.now(timezone.utc).date()
+    out=[]
+    for i in range(days-1,-1,-1):
+        day=(today-timedelta(days=i)).isoformat()
+        row=dict(by.get(day,{"day":day}))
+        row["day"]=day
+        for f in fields: row.setdefault(f,0)
+        out.append(row)
+    return out
+
 # ------------------------------------------------------------------ server
 class Handler(BaseHTTPRequestHandler):
-    server_version="MithaqVerify/2.0"
+    server_version="MithaqVerify/3.0"
     def log_message(self,*a): pass
     def _headers(self,code,ctype,length,extra=None):
         self.send_response(code)
@@ -506,10 +686,20 @@ class Handler(BaseHTTPRequestHandler):
         if not ctx.get("org"):
             self.send_json(403,{"error":"no_organization"}); return None
         if ROLES.get(ctx["role"],0)<ROLES[min_role]:
+            self._audit_denial(conn,ctx,"role_denied",{"required":min_role,"role":ctx["role"]})
             self.send_json(403,{"error":"insufficient_role","required":min_role,"role":ctx["role"]}); return None
         if scope and "admin" not in ctx["scopes"] and scope not in ctx["scopes"]:
+            self._audit_denial(conn,ctx,"scope_denied",{"required":scope,"scopes":ctx["scopes"]})
             self.send_json(403,{"error":"insufficient_scope","required":scope,"scopes":ctx["scopes"]}); return None
         return ctx
+    def _audit_denial(self,conn,ctx,action,details):
+        try:
+            audit(conn,ctx["user"]["id"],action,
+                  {**details,"path":urlparse(self.path).path,"auth_type":ctx.get("auth_type")},
+                  ctx["org"]["id"] if ctx.get("org") else None)
+            conn.commit()
+        except Exception:
+            conn.rollback()
     def profile(self,conn,ctx):
         plan_name,plan=ctx_plan(ctx)
         org=ctx["org"]; used=usage_this_month(conn,org["id"] if org else None,ctx["user"]["id"])
@@ -545,13 +735,50 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     conn.execute("SELECT 1"); db_ok=True
                 except Exception: db_ok=False
+                since24=(datetime.now(timezone.utc)-timedelta(hours=24)).isoformat()
+                history=[]
+                if db_ok:
+                    first=conn.execute("SELECT MIN(created_at) m FROM status_pings").fetchone()["m"]
+                    rows={r["day"]:r["c"] for r in conn.execute(
+                      "SELECT substr(created_at,1,10) day,COUNT(*) c FROM status_pings "
+                      "WHERE created_at>=? GROUP BY day",
+                      ((datetime.now(timezone.utc)-timedelta(days=90)).isoformat(),))}
+                    today=datetime.now(timezone.utc).date()
+                    for i in range(89,-1,-1):
+                        day=(today-timedelta(days=i)).isoformat()
+                        beats=rows.get(day,0)
+                        history.append({"day":day,"heartbeats":beats,
+                          "coverage_pct":round(min(100.0,beats/1440*100),1) if beats else None})
+                else:
+                    first=None
                 return self.send_json(200 if db_ok else 503,{
                   "status":"ok" if db_ok else "degraded","service":"mithaq-verify",
                   "version":VERSION,"uptime_s":round(time.time()-STARTED_AT),
-                  "db":"ok" if db_ok else "error",
+                  "started_at":datetime.fromtimestamp(STARTED_AT,timezone.utc).isoformat(),
+                  "db":"ok" if db_ok else "error","db_backend":DB_BACKEND,
                   "billing_mode":"stripe" if STRIPE_SECRET_KEY else "mock",
-                  "orgs":conn.execute("SELECT COUNT(*) c FROM orgs").fetchone()["c"],
-                  "checks_total":conn.execute("SELECT COUNT(*) c FROM checks").fetchone()["c"]})
+                  "components":{
+                    "api":{"status":"operational" if db_ok else "degraded"},
+                    "database":{"status":"operational" if db_ok else "outage","backend":DB_BACKEND},
+                    "billing":{"status":"operational" if STRIPE_SECRET_KEY else "mock_mode",
+                               "note":"Mock billing until Stripe keys are configured; no real charges." if not STRIPE_SECRET_KEY else "Stripe connected."},
+                    "webhooks":{"status":"operational",
+                                "pending_retries":conn.execute("SELECT COUNT(*) c FROM webhook_deliveries WHERE status='pending_retry'").fetchone()["c"] if db_ok else None,
+                                "max_attempts":WEBHOOK_MAX_ATTEMPTS},
+                    "alerts":{"status":"operational"}},
+                  "checks_24h":conn.execute("SELECT COUNT(*) c FROM checks WHERE created_at>=?",(since24,)).fetchone()["c"] if db_ok else None,
+                  "orgs":conn.execute("SELECT COUNT(*) c FROM orgs").fetchone()["c"] if db_ok else None,
+                  "checks_total":conn.execute("SELECT COUNT(*) c FROM checks").fetchone()["c"] if db_ok else None,
+                  "history_90d":history,
+                  "history_since":first,
+                  "history_note":"Self-recorded 1-minute heartbeats since v3 deployment; "
+                                 "days before history_since have no data (null), not invented uptime.",
+                  "incidents":[],"maintenance":None})
+            if path=="/api/scopes":
+                return self.send_json(200,{"scopes":SCOPE_MATRIX,
+                  "note":"admin implies all scopes. Sessions carry all scopes; "
+                         "API keys only their own. /auth/me is the only "
+                         "authenticated endpoint without a scope requirement."})
             if path=="/api/plans":
                 return self.send_json(200,{"plans":PLANS,
                   "billing_mode":"stripe" if STRIPE_SECRET_KEY else "mock"})
@@ -591,12 +818,12 @@ class Handler(BaseHTTPRequestHandler):
                   "SELECT id,name,prefix,scopes,org_id,created_at,revoked,last_used_at FROM api_keys WHERE org_id=? ORDER BY id DESC",(ctx["org"]["id"],))]
                 return self.send_json(200,{"keys":rows})
             if path=="/orgs":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if ctx: return self.send_json(200,{"orgs":orgs_for_user(conn,ctx["user"]["id"])})
                 return
             m=re.match(r"^/orgs/(\d+)/members$",path)
             if m:
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if not ctx: return
                 oid=int(m.group(1))
                 if oid!=ctx["org"]["id"]:
@@ -607,13 +834,13 @@ class Handler(BaseHTTPRequestHandler):
                   "SELECT id,email,role,expires_at,accepted_at,created_at FROM invitations WHERE org_id=? ORDER BY id DESC",(oid,))]
                 return self.send_json(200,{"members":members,"invitations":invites})
             if path=="/v1/rules":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if not ctx: return
                 rows=[{**dict(r),"config":json.loads(r["config"] or "{}")} for r in conn.execute(
                   "SELECT id,name,type,config,enabled,priority,created_at FROM rules WHERE org_id=? ORDER BY priority,id",(ctx["org"]["id"],))]
                 return self.send_json(200,{"rules":rows})
             if path=="/v1/cases":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if not ctx: return
                 status=q.get("status","open")
                 sql=("SELECT cs.id,cs.check_id,cs.status,cs.resolution,cs.notes,cs.created_at,cs.resolved_at,"
@@ -627,61 +854,118 @@ class Handler(BaseHTTPRequestHandler):
                     d=dict(r); d["reasons"]=json.loads(d["reasons"] or "[]"); rows.append(d)
                 return self.send_json(200,{"cases":rows})
             if path=="/v1/checks":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if not ctx: return
                 rows=[]
                 for r in conn.execute("SELECT * FROM checks WHERE org_id=? ORDER BY id DESC LIMIT 200",(ctx["org"]["id"],)):
                     d=dict(r); d["reasons"]=json.loads(d["reasons"] or "[]"); rows.append(d)
                 return self.send_json(200,{"checks":rows})
             if path=="/v1/analytics":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if not ctx: return
                 try: days=max(1,min(365,int(q.get("days","30"))))
                 except ValueError: days=30
                 since=(datetime.now(timezone.utc)-timedelta(days=days)).isoformat()
                 oid=ctx["org"]["id"]
                 tot=conn.execute("SELECT COUNT(*) checks,"
-                  "SUM(decision='allow') allow_c,SUM(decision='review') review_c,SUM(decision='block') block_c,"
+                  "SUM(CASE WHEN decision='allow' THEN 1 ELSE 0 END) allow_c,SUM(CASE WHEN decision='review' THEN 1 ELSE 0 END) review_c,SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END) block_c,"
                   "COALESCE(AVG(risk_score),0) avg_risk,COALESCE(SUM(amount),0) amount_checked "
                   "FROM checks WHERE org_id=? AND created_at>=?",(oid,since)).fetchone()
                 by_day=[dict(r) for r in conn.execute(
-                  "SELECT substr(created_at,1,10) day,COUNT(*) checks,SUM(decision='allow') allow_c,"
-                  "SUM(decision='review') review_c,SUM(decision='block') block_c FROM checks "
+                  "SELECT substr(created_at,1,10) day,COUNT(*) checks,SUM(CASE WHEN decision='allow' THEN 1 ELSE 0 END) allow_c,"
+                  "SUM(CASE WHEN decision='review' THEN 1 ELSE 0 END) review_c,SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END) block_c FROM checks "
                   "WHERE org_id=? AND created_at>=? GROUP BY day ORDER BY day",(oid,since))]
                 for d in by_day:
                     d["allow"],d["review"],d["block"]=d.pop("allow_c") or 0,d.pop("review_c") or 0,d.pop("block_c") or 0
+                by_day=_zero_fill_days(by_day,days,("checks","allow","review","block"))
+                by_category=[dict(r) for r in conn.execute(
+                  "SELECT COALESCE(category,'uncategorized') category,COUNT(*) checks,"
+                  "SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END) blocks,COALESCE(SUM(amount),0) amount "
+                  "FROM checks WHERE org_id=? AND created_at>=? GROUP BY category ORDER BY checks DESC LIMIT 20",(oid,since))]
+                by_currency=[dict(r) for r in conn.execute(
+                  "SELECT currency,COUNT(*) checks,COALESCE(SUM(amount),0) amount FROM checks "
+                  "WHERE org_id=? AND created_at>=? GROUP BY currency ORDER BY checks DESC",(oid,since))]
                 dist=[{"bucket":b,"count":conn.execute(
                     "SELECT COUNT(*) c FROM checks WHERE org_id=? AND created_at>=? AND risk_score>=? AND risk_score<?",
                     (oid,since,lo,hi)).fetchone()["c"]}
                   for b,lo,hi in [("0-24",0,25),("25-44",25,45),("45-74",45,75),("75-100",75,101)]]
                 top=[dict(r) for r in conn.execute(
-                  "SELECT counterparty_id,COUNT(*) checks,SUM(decision='block') blocks,AVG(risk_score) avg_risk "
+                  "SELECT counterparty_id,COUNT(*) checks,SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END) blocks,AVG(risk_score) avg_risk "
                   "FROM checks WHERE org_id=? AND created_at>=? GROUP BY counterparty_id ORDER BY checks DESC LIMIT 10",(oid,since))]
                 return self.send_json(200,{"days":days,"totals":{
                     "checks":tot["checks"],"allow":tot["allow_c"] or 0,"review":tot["review_c"] or 0,
                     "block":tot["block_c"] or 0,"avg_risk":round(tot["avg_risk"],1),
                     "amount_checked":tot["amount_checked"]},
-                  "by_day":by_day,"risk_distribution":dist,"top_counterparties":top})
+                  "by_day":by_day,"risk_distribution":dist,"top_counterparties":top,
+                  "by_category":by_category,"by_currency":by_currency,
+                  "decision_rates":{k:(round((tot[k+"_c"] or 0)/tot["checks"]*100,1) if tot["checks"] else 0.0)
+                                    for k in ("allow","review","block")}})
+            if path=="/v1/analytics/usage":
+                ctx=self.require(conn,"viewer","read")
+                if not ctx: return
+                try: days=max(1,min(365,int(q.get("days","30"))))
+                except ValueError: days=30
+                oid=ctx["org"]["id"]
+                since=(datetime.now(timezone.utc)-timedelta(days=days)).isoformat()
+                usage_rows={r["day"]:r["c"] for r in conn.execute(
+                  "SELECT substr(created_at,1,10) day,COUNT(*) c FROM usage "
+                  "WHERE org_id=? AND created_at>=? GROUP BY day",(oid,since))}
+                check_rows=[dict(r) for r in conn.execute(
+                  "SELECT substr(created_at,1,10) day,COUNT(*) checks,"
+                  "SUM(CASE WHEN decision='allow' THEN 1 ELSE 0 END) allow_c,"
+                  "SUM(CASE WHEN decision='review' THEN 1 ELSE 0 END) review_c,"
+                  "SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END) block_c,"
+                  "COALESCE(AVG(risk_score),0) avg_risk FROM checks "
+                  "WHERE org_id=? AND created_at>=? GROUP BY day",(oid,since))]
+                for d in check_rows:
+                    d["allow"],d["review"],d["block"]=d.pop("allow_c") or 0,d.pop("review_c") or 0,d.pop("block_c") or 0
+                    d["avg_risk"]=round(d["avg_risk"],1)
+                series=_zero_fill_days(check_rows,days,("checks","allow","review","block","avg_risk"))
+                for d in series: d["metered_calls"]=usage_rows.get(d["day"],0)
+                plan_name,plan=ctx_plan(ctx)
+                used=usage_this_month(conn,oid,ctx["user"]["id"])
+                now=datetime.now(timezone.utc)
+                dim=calendar.monthrange(now.year,now.month)[1]
+                projected=round(used/now.day*dim) if now.day else used
+                return self.send_json(200,{"days":days,"series":series,
+                  "by_endpoint":[dict(r) for r in conn.execute(
+                    "SELECT endpoint,COUNT(*) calls FROM usage WHERE org_id=? AND created_at>=? "
+                    "GROUP BY endpoint ORDER BY calls DESC",(oid,since))],
+                  "by_category":[dict(r) for r in conn.execute(
+                    "SELECT COALESCE(category,'uncategorized') category,COUNT(*) checks,"
+                    "SUM(CASE WHEN decision='block' THEN 1 ELSE 0 END) blocks,COALESCE(SUM(amount),0) amount "
+                    "FROM checks WHERE org_id=? AND created_at>=? GROUP BY category ORDER BY checks DESC LIMIT 20",(oid,since))],
+                  "top_agents":[dict(r) for r in conn.execute(
+                    "SELECT agent_id,COUNT(*) checks FROM checks WHERE org_id=? AND created_at>=? "
+                    "GROUP BY agent_id ORDER BY checks DESC LIMIT 10",(oid,since))],
+                  "quota":{"plan":plan_name,"used_this_month":used,
+                    "monthly_limit":plan["monthly_checks"],
+                    "remaining":max(0,plan["monthly_checks"]-used),
+                    "pct_used":round(used/plan["monthly_checks"]*100,1) if plan["monthly_checks"] else 0.0,
+                    "projected_month_end":projected,
+                    "projection_basis":"linear estimate: used/day_of_month*days_in_month — an estimate, not a bill"},
+                  "totals":{"metered_calls":sum(usage_rows.values()),
+                            "checks":sum(d["checks"] for d in series)}})
             if path=="/v1/alerts":
-                ctx=self.require(conn,"analyst")
+                ctx=self.require(conn,"analyst","read")
                 if not ctx: return
                 rows=[{**dict(r),"events":json.loads(r["events"] or "[]")} for r in conn.execute(
                   "SELECT id,channel,target,events,active,created_at FROM alerts WHERE org_id=?",(ctx["org"]["id"],))]
                 return self.send_json(200,{"alerts":rows})
             if path=="/v1/alerts/events":
-                ctx=self.require(conn,"analyst")
+                ctx=self.require(conn,"analyst","read")
                 if not ctx: return
                 rows=[dict(r) for r in conn.execute(
                   "SELECT id,event,channel,status,created_at FROM alert_events WHERE org_id=? ORDER BY id DESC LIMIT 100",(ctx["org"]["id"],))]
                 return self.send_json(200,{"events":rows})
             if path=="/v1/integrations":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if not ctx: return
                 configs=[{**dict(r),"config":json.loads(r["config"] or "{}")} for r in conn.execute(
                   "SELECT provider,config,created_at FROM integrations WHERE org_id=?",(ctx["org"]["id"],))]
                 return self.send_json(200,{"recipes":INTEGRATION_RECIPES,"configs":configs})
             if path=="/v1/audit":
-                ctx=self.require(conn,"analyst")
+                ctx=self.require(conn,"analyst","read")
                 if not ctx: return
                 rows=[]
                 for r in conn.execute(
@@ -690,11 +974,11 @@ class Handler(BaseHTTPRequestHandler):
                     d=dict(r); d["details"]=json.loads(d["details"] or "{}"); rows.append(d)
                 return self.send_json(200,{"audit":rows})
             if path=="/v1/onboarding":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","read")
                 if ctx: return self.send_json(200,onboarding_state(conn,ctx["org"]["id"]))
                 return
             if path=="/v1/export":
-                ctx=self.require(conn,"analyst")
+                ctx=self.require(conn,"analyst","read")
                 if not ctx: return
                 typ=q.get("type","checks"); fmt=q.get("format","json"); oid=ctx["org"]["id"]
                 if typ=="checks":
@@ -714,20 +998,40 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_bytes(200,json.dumps({typ:rows},ensure_ascii=False).encode(),
                     "application/json",{"Content-Disposition":f'attachment; filename="mithaq-{typ}.json"'})
             if path=="/v1/webhooks":
-                ctx=self.require(conn,"analyst")
+                ctx=self.require(conn,"analyst","read")
                 if not ctx: return
                 rows=[dict(r) for r in conn.execute(
                   "SELECT id,url,events,active,created_at FROM webhooks WHERE org_id=?",(ctx["org"]["id"],))]
                 return self.send_json(200,{"webhooks":rows})
+            if path=="/v1/webhooks/deliveries":
+                ctx=self.require(conn,"analyst","read")
+                if not ctx: return
+                sql=("SELECT d.id,d.webhook_id,d.event,d.status,d.attempts,d.next_retry_at,"
+                     "d.last_error,d.created_at,d.updated_at FROM webhook_deliveries d "
+                     "JOIN webhooks w ON w.id=d.webhook_id WHERE w.org_id=?")
+                args=[ctx["org"]["id"]]
+                if q.get("status"): sql+=" AND d.status=?"; args.append(q["status"])
+                if q.get("webhook_id"): sql+=" AND d.webhook_id=?"; args.append(q["webhook_id"])
+                try: limit=max(1,min(500,int(q.get("limit","100"))))
+                except ValueError: limit=100
+                sql+=" ORDER BY d.id DESC LIMIT ?"; args.append(limit)
+                rows=[dict(r) for r in conn.execute(sql,args)]
+                summary={r["status"]:r["c"] for r in conn.execute(
+                  "SELECT d.status,COUNT(*) c FROM webhook_deliveries d JOIN webhooks w ON w.id=d.webhook_id "
+                  "WHERE w.org_id=? GROUP BY d.status",(ctx["org"]["id"],))}
+                return self.send_json(200,{"deliveries":rows,"summary":summary,
+                  "retry_policy":{"max_attempts":WEBHOOK_MAX_ATTEMPTS,
+                    "base_backoff_s":WEBHOOK_RETRY_BASE_S,"max_backoff_s":WEBHOOK_RETRY_MAX_S,
+                    "schedule":"exponential: base * 2^(attempt-1), capped"}})
             if path=="/billing/invoices":
-                ctx=self.require(conn,"admin")
+                ctx=self.require(conn,"admin","read")
                 if not ctx: return
                 rows=[dict(r) for r in conn.execute(
                   "SELECT id,plan,amount_usd,status,period,created_at FROM invoices WHERE org_id=? ORDER BY id DESC",(ctx["org"]["id"],))]
                 return self.send_json(200,{"invoices":rows,
                   "billing_mode":"stripe" if STRIPE_SECRET_KEY else "mock"})
             if path=="/billing/portal":
-                ctx=self.require(conn,"owner")
+                ctx=self.require(conn,"owner","admin")
                 if not ctx: return
                 org=ctx["org"]
                 if STRIPE_SECRET_KEY and org["stripe_customer_id"]:
@@ -847,7 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(200,{"ok":True,"org_id":oid,"plan":plan})
                 return self.send_json(404,{"error":"not_found"})
             if path=="/invitations/accept":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","write")
                 if not ctx: return
                 token=str(body.get("token",""))
                 inv=conn.execute("SELECT * FROM invitations WHERE token_hash=? AND accepted_at IS NULL",(sha256_hex(token),)).fetchone()
@@ -863,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200,{"ok":True,"org_id":inv["org_id"],"role":inv["role"]})
             # ---- org management
             if path=="/orgs":
-                ctx=self.require(conn)
+                ctx=self.require(conn,"viewer","admin")
                 if not ctx: return
                 name=str(body.get("name","")).strip()[:120]
                 if not name: return self.send_json(400,{"error":"name required"})
@@ -872,7 +1176,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(201,{"id":oid,"name":name,"role":"owner","plan":"free"})
             m=re.match(r"^/orgs/(\d+)/invite$",path)
             if m:
-                ctx=self.require(conn,"admin")
+                ctx=self.require(conn,"admin","admin")
                 if not ctx: return
                 oid=int(m.group(1))
                 if oid!=ctx["org"]["id"]: return self.send_json(403,{"error":"org_access_denied"})
@@ -897,7 +1201,7 @@ class Handler(BaseHTTPRequestHandler):
                     "note":"Shown once. Share securely; expires in 7 days. No email was sent unless SMTP is configured by the operator."})
             m=re.match(r"^/orgs/(\d+)/members/(\d+)/(role|remove)$",path)
             if m:
-                ctx=self.require(conn,"admin")
+                ctx=self.require(conn,"admin","admin")
                 if not ctx: return
                 oid,uid,action=int(m.group(1)),int(m.group(2)),m.group(3)
                 if oid!=ctx["org"]["id"]: return self.send_json(403,{"error":"org_access_denied"})
@@ -948,7 +1252,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(201,{"id":kid,"api_key":raw,"note":"Old key revoked. New key shown once."})
             # ---- billing
             if path=="/billing/checkout":
-                ctx=self.require(conn,"owner")
+                ctx=self.require(conn,"owner","admin")
                 if not ctx: return
                 plan=str(body.get("plan",""))
                 if plan not in PLANS or plan=="free":
@@ -987,14 +1291,25 @@ class Handler(BaseHTTPRequestHandler):
                 cfg_err=None
                 if rtype=="thresholds" and not (is_number(cfg.get("review_at")) or is_number(cfg.get("block_at"))):
                     cfg_err="thresholds needs review_at and/or block_at numbers"
-                elif rtype in ("allowlist","blocklist") and not (isinstance(cfg.get("counterparties"),list) and cfg["counterparties"]):
+                elif rtype in ("allowlist","blocklist","counterparty_list") and not (
+                        isinstance(cfg.get("counterparties") or cfg.get("entries"),list)
+                        and (cfg.get("counterparties") or cfg.get("entries"))):
                     cfg_err=f"{rtype} needs non-empty counterparties list"
-                elif rtype=="velocity" and not (is_number(cfg.get("max_checks_per_hour")) or is_number(cfg.get("max_amount_per_day"))):
-                    cfg_err="velocity needs max_checks_per_hour and/or max_amount_per_day"
+                elif rtype=="counterparty_list" and cfg.get("mode") not in ("allow","block"):
+                    cfg_err="counterparty_list needs mode allow|block"
+                elif rtype=="category_cap" and not any(is_number(cfg.get(k)) for k in
+                        ("max_amount","max_daily_total","max_monthly_total")):
+                    cfg_err="category_cap needs max_amount and/or max_daily_total and/or max_monthly_total"
+                elif rtype=="velocity" and not any(is_number(cfg.get(k)) for k in
+                        ("max_checks","max_checks_per_hour","max_amount_per_day",
+                         "max_amount_window","max_distinct_counterparties_per_day")):
+                    cfg_err="velocity needs a numeric cap (max_checks, max_amount_window, max_amount_per_day, max_distinct_counterparties_per_day)"
                 elif rtype=="max_amount" and not is_number(cfg.get("limit")):
                     cfg_err="max_amount needs numeric limit"
                 elif rtype=="min_trust" and not is_number(cfg.get("score")):
                     cfg_err="min_trust needs numeric score"
+                if not cfg_err and cfg.get("action") not in (None,"block","review"):
+                    cfg_err="action must be block or review"
                 if cfg_err:
                     return self.send_json(400,{"error":cfg_err})
                 plan_name,plan=ctx_plan(ctx)
@@ -1077,6 +1392,28 @@ class Handler(BaseHTTPRequestHandler):
                 onboarding_mark(conn,ctx["org"]["id"],step,1 if body.get("done",True) else 0)
                 conn.commit()
                 return self.send_json(200,onboarding_state(conn,ctx["org"]["id"]))
+            m=re.match(r"^/v1/webhooks/deliveries/(\d+)/retry$",path)
+            if m:
+                ctx=self.require(conn,"admin","write")
+                if not ctx: return
+                did=int(m.group(1))
+                d=conn.execute(
+                  "SELECT d.* FROM webhook_deliveries d JOIN webhooks w ON w.id=d.webhook_id "
+                  "WHERE d.id=? AND w.org_id=?",(did,ctx["org"]["id"])).fetchone()
+                if not d: return self.send_json(404,{"error":"delivery_not_found"})
+                if d["status"] not in ("pending_retry","failed"):
+                    return self.send_json(409,{"error":"delivery_not_retryable","status":d["status"]})
+                # manual retry grants one more attempt even if exhausted
+                conn.execute(
+                  "UPDATE webhook_deliveries SET status='pending_retry',next_retry_at=?,"
+                  "attempts=?,updated_at=? WHERE id=?",
+                  (time.time(),min(d["attempts"] or 1,max(0,WEBHOOK_MAX_ATTEMPTS-1)),now_iso(),did))
+                audit(conn,ctx["user"]["id"],"webhook_delivery_retry",{"delivery_id":did},ctx["org"]["id"])
+                conn.commit()
+                process_due_webhook_retries(conn)
+                row=conn.execute("SELECT id,webhook_id,event,status,attempts,next_retry_at,last_error,created_at,updated_at "
+                                 "FROM webhook_deliveries WHERE id=?",(did,)).fetchone()
+                return self.send_json(200,{"delivery":dict(row)})
             # ---- core API
             if path.startswith("/v1/"):
                 scope="check" if path in METERED else "write"
@@ -1194,10 +1531,11 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
+    threading.Thread(target=_background_worker,daemon=True,name="mv-worker").start()
     server=ThreadingHTTPServer(("0.0.0.0",PORT),Handler)
     server.daemon_threads=True
     print(f"Mithaq Verify SaaS v{VERSION} on http://0.0.0.0:{PORT} "
-          f"(billing={'stripe' if STRIPE_SECRET_KEY else 'mock'})")
+          f"(db={DB_BACKEND}, billing={'stripe' if STRIPE_SECRET_KEY else 'mock'})")
     server.serve_forever()
 if __name__=="__main__":
     main()

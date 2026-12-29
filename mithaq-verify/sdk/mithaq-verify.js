@@ -38,7 +38,7 @@ export class MithaqVerify {
   createWebhook(url, events = ["risk_check.completed"]) {
     return this._call("POST", "/v1/webhooks", { url, events });
   }
-  // SaaS v2 (write/admin scoped key where noted)
+  // SaaS v2/v3 (scoped key: read for GETs, write for POSTs)
   analytics(days = 30) { return this._call("GET", `/v1/analytics?days=${days}`); }
   cases(status = "open") { return this._call("GET", `/v1/cases?status=${status}`); }
   resolveCase(id, action, notes = "") {
@@ -48,5 +48,13 @@ export class MithaqVerify {
   createRule(name, type, config) {
     return this._call("POST", "/v1/rules", { name, type, config });
   }
+  usageAnalytics(days = 30) { return this._call("GET", `/v1/analytics/usage?days=${days}`); }
+  webhookDeliveries({ status, webhookId, limit = 100 } = {}) {
+    const q = new URLSearchParams({ limit });
+    if (status) q.set("status", status);
+    if (webhookId) q.set("webhook_id", webhookId);
+    return this._call("GET", `/v1/webhooks/deliveries?${q}`);
+  }
+  retryDelivery(id) { return this._call("POST", `/v1/webhooks/deliveries/${id}/retry`, {}); }
 }
 export default MithaqVerify;

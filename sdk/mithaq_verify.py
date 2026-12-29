@@ -66,7 +66,7 @@ class MithaqVerify:
         return self._call("POST", "/v1/webhooks",
                           {"url": url, "events": list(events)})
 
-    # --- SaaS v2 helpers (need write/admin scoped key where noted) ---
+    # --- SaaS v2/v3 helpers (scoped key: read for GETs, write for POSTs) ---
     def analytics(self, days=30):
         return self._call("GET", f"/v1/analytics?days={int(days)}")
     def cases(self, status="open"):
@@ -79,3 +79,15 @@ class MithaqVerify:
     def create_rule(self, name, type, config):
         return self._call("POST", "/v1/rules",
                           {"name": name, "type": type, "config": config})
+    def usage_analytics(self, days=30):
+        return self._call("GET", f"/v1/analytics/usage?days={int(days)}")
+    def webhook_deliveries(self, status=None, webhook_id=None, limit=100):
+        q = f"?limit={int(limit)}"
+        if status:
+            q += f"&status={urllib.parse.quote(status)}"
+        if webhook_id:
+            q += f"&webhook_id={int(webhook_id)}"
+        return self._call("GET", "/v1/webhooks/deliveries" + q)
+    def retry_delivery(self, delivery_id):
+        return self._call("POST",
+                          f"/v1/webhooks/deliveries/{int(delivery_id)}/retry", {})

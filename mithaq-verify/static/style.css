@@ -1,4 +1,4 @@
-/* Mithaq Verify SaaS v2 — Material 3-ish, light/dark, RTL/LTR, responsive */
+/* Mithaq Verify SaaS v3 — Material 3-ish, light/dark, RTL/LTR, responsive */
 :root{
   --primary:#006c4c;--on-primary:#fff;--primary-container:#8ff8c8;--on-primary-container:#002114;
   --secondary-container:#d3e8d8;--on-secondary-container:#0c1f13;
@@ -128,3 +128,10 @@ details{margin:10px 0}summary{cursor:pointer;font-weight:700;color:var(--primary
   canvas.chart{height:210px}
 }
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+.history-bars{display:flex;gap:2px;align-items:flex-end;height:56px;direction:ltr}
+.history-bars i{flex:1;background:var(--surface-variant);border-radius:2px;min-height:6px}
+.history-bars i.ok{background:var(--allow)}
+.history-bars i.partial{background:var(--review)}
+.chip.pending_retry{background:var(--warn-container);color:var(--warn)}
+.chip.skipped_mock,.chip.cancelled_inactive{background:var(--surface-variant);color:var(--on-surface-variant)}

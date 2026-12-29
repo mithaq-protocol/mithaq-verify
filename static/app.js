@@ -1,5 +1,5 @@
 'use strict';
-/* Mithaq Verify SaaS v2 frontend. XSS-safe: dynamic data only via textContent/createElement. */
+/* Mithaq Verify SaaS v3 frontend. XSS-safe: dynamic data only via textContent/createElement. */
 const $ = id => document.getElementById(id);
 
 /* ---------------- i18n ---------------- */
@@ -81,7 +81,30 @@ const I18N = {
     confirm_remove:'Remove this member?', confirm_revoke:'Revoke this key?',
     confirm_delete:'Delete this rule?', confirm_rotate:'Rotate this key? The old secret stops working.',
     invalid_json:'Invalid JSON config', accepted:'Invitation accepted',
-    org_created:'Organization created', switched:'Organization switched'
+    org_created:'Organization created', switched:'Organization switched',
+    analyst:'Analyst', category_cap:'Category cap', counterparty_list:'Counterparty list',
+    category:'Category', max_daily:'Max daily total', mode:'Mode (allow/block)',
+    action_review:'Action (block/review)', distinct_cp:'Max distinct counterparties/day',
+    usage_by_day:'Metered usage by day', by_category:'Checks by category',
+    webhook_deliveries:'Webhook delivery log',
+    webhook_deliveries_p:'Failed deliveries retry automatically with exponential backoff; every attempt is logged here.',
+    attempts:'Attempts', next_retry:'Next retry', retry:'Retry now',
+    components:'Components', history_90d:'Last 90 days (self-recorded heartbeats)',
+    live_checking:'Checking live status…', live_ok:'All systems operational',
+    step_create_org:'Create your organization', step_set_rule:'Add a risk rule',
+    step_connect_webhook:'Connect a webhook', step_choose_plan:'Choose a plan',
+    v3_h:'New in v3',
+    v3_rules:'Risk rules v2', v3_rules_p:'Category caps (single/daily/monthly), counterparty allow/block lists with expiry and wildcards, velocity windows and distinct-counterparty caps — with block or review actions.',
+    v3_hooks:'Webhook retries', v3_hooks_p:'Failed webhook deliveries retry with exponential backoff and a full delivery log you can inspect and re-drive manually.',
+    v3_usage:'Usage analytics', v3_usage_p:'Chart-ready daily usage, category and endpoint breakdowns, and honest quota projection against your plan.',
+    v3_scopes:'Scoped keys, enforced', v3_scopes_p:'read / check / write / admin scopes are enforced on every endpoint, and every denial is audit-logged.',
+    faq_h:'FAQ',
+    faq1_q:'What if a counterparty has no history?',
+    faq1_p:'Its trust score is null (insufficient evidence) — we never invent a number. The check still returns a decision with clear reasons, usually review.',
+    faq2_q:'Are you charging real money today?',
+    faq2_p:'No. Billing is in explicit mock mode until company formation and Stripe connection complete. Nothing is charged without clear notice.',
+    faq3_q:'Can I limit what an API key can do?',
+    faq3_p:'Yes: read, check, write and admin scopes, enforced server-side on every endpoint. A check-only key cannot read your data, invite members, or touch billing.'
   },
   ar: {
     home:'الرئيسية', docs:'المستندات', dashboard:'لوحة التحكم', status:'الحالة', pricing:'الأسعار',
@@ -160,7 +183,30 @@ const I18N = {
     confirm_remove:'إزالة هذا العضو؟', confirm_revoke:'إلغاء هذا المفتاح؟',
     confirm_delete:'حذف هذه القاعدة؟', confirm_rotate:'تدوير هذا المفتاح؟ السر القديم سيتوقف.',
     invalid_json:'إعدادات JSON غير صالحة', accepted:'تم قبول الدعوة',
-    org_created:'أُنشئت المنظمة', switched:'تم تبديل المنظمة'
+    org_created:'أُنشئت المنظمة', switched:'تم تبديل المنظمة',
+    analyst:'محلّل', category_cap:'سقف فئة', counterparty_list:'قائمة أطراف',
+    category:'الفئة', max_daily:'أقصى مجموع يومي', mode:'الوضع (allow/block)',
+    action_review:'الإجراء (block/review)', distinct_cp:'أقصى أطراف مختلفة/يوم',
+    usage_by_day:'الاستخدام المحسوب يومياً', by_category:'الفحوصات حسب الفئة',
+    webhook_deliveries:'سجل تسليم Webhooks',
+    webhook_deliveries_p:'التسليمات الفاشلة تُعاد تلقائياً بتراجع أسي، وكل محاولة مسجلة هنا.',
+    attempts:'المحاولات', next_retry:'الإعادة التالية', retry:'أعد الآن',
+    components:'المكوّنات', history_90d:'آخر 90 يوماً (نبضات مسجلة ذاتياً)',
+    live_checking:'جارٍ فحص الحالة الحية…', live_ok:'كل الأنظمة تعمل',
+    step_create_org:'أنشئ منظمتك', step_set_rule:'أضف قاعدة مخاطر',
+    step_connect_webhook:'اربط Webhook', step_choose_plan:'اختر خطة',
+    v3_h:'الجديد في v3',
+    v3_rules:'قواعد مخاطر v2', v3_rules_p:'أسقف فئات (مفرد/يومي/شهري)، قوائم سماح/حظر بانتهاء وأنماط، نوافذ سرعة وحدود أطراف مختلفة — بإجراء حظر أو مراجعة.',
+    v3_hooks:'إعادة Webhooks', v3_hooks_p:'التسليمات الفاشلة تُعاد بتراجع أسي مع سجل تسليم كامل يمكنك فحصه وإعادة تشغيله يدوياً.',
+    v3_usage:'تحليلات الاستخدام', v3_usage_p:'استخدام يومي جاهز للرسوم، تفصيل حسب الفئة ونقطة النهاية، وتوقع صادق لحصة خطتك.',
+    v3_scopes:'مفاتيح بنطاقات مفروضة', v3_scopes_p:'نطاقات read / check / write / admin مفروضة على كل نقطة نهاية، وكل رفض مسجل في التدقيق.',
+    faq_h:'أسئلة شائعة',
+    faq1_q:'ماذا لو لم يكن للطرف المقابل أي سجل؟',
+    faq1_p:'درجة ثقته فارغة (أدلة غير كافية) — لا نخترع رقماً أبداً. الفحص يعطي قراراً بأسباب واضحة، غالباً مراجعة.',
+    faq2_q:'هل تخصمون مالاً حقيقياً اليوم؟',
+    faq2_p:'لا. الفوترة بوضع تجريبي Mock صريح حتى اكتمال تأسيس الشركة وربط Stripe. لا خصم دون إعلان واضح.',
+    faq3_q:'هل أستطيع تحديد صلاحيات مفتاح API؟',
+    faq3_p:'نعم: نطاقات read وcheck وwrite وadmin مفروضة خادمياً على كل نقطة نهاية. مفتاح check فقط لا يقرأ بياناتك ولا يدعو أعضاء ولا يلمس الفوترة.'
   }
 };
 let LANG = localStorage.getItem('mv_lang') ||
@@ -279,9 +325,9 @@ function exportButtons(type) {
 }
 
 /* ---------------- Dashboard ---------------- */
-const SCOPES = ['risk_check', 'trust_score', 'receipts', 'webhooks', 'rules', 'cases'];
-const ONBOARDING_STEPS = ['create_key', 'first_check', 'add_rule', 'invite_team',
-  'setup_alert', 'add_webhook', 'upgrade', 'verify_receipt'];
+const SCOPES = ['read', 'check', 'write', 'admin'];
+const ONBOARDING_STEPS = ['create_org', 'create_key', 'first_check',
+  'invite_team', 'set_rule', 'connect_webhook', 'choose_plan'];
 
 function currentOrgId(me) {
   return localStorage.getItem('mv_org') ||
@@ -393,6 +439,10 @@ async function loadOverview() {
     const d = await api('/v1/analytics?days=' + encodeURIComponent(days));
     window.__mvAnalytics = d;
     renderOverview(d);
+    try {
+      const u = await api('/v1/analytics/usage?days=' + encodeURIComponent(days));
+      window.__mvUsage = u; renderUsage(u);
+    } catch (e) { /* usage chart is additive; overview already rendered */ }
   } catch (e) {
     const c = $('overviewStats'); if (c) errBox(c, e);
   }
@@ -433,6 +483,43 @@ function setupCanvas(cv) {
 function drawCharts(d) {
   if (!d) return;
   drawByDay(d); drawDonut(d); drawRiskDist(d);
+  if (window.__mvUsage) drawUsage(window.__mvUsage);
+}
+function renderUsage(u) {
+  const cats = clear($('byCategory'));
+  if (cats) {
+    const rows = asArray(u, 'by_category');
+    if (!rows.length) emptyBox(cats);
+    else cats.appendChild(table([t('category'), t('checks'), t('blocks'), t('amount')],
+      rows.map(r => [r.category, fmtNum(r.checks), fmtNum(r.blocks), fmtNum(r.amount)])));
+  }
+  const q = u.quota || {}, qEl = $('quotaInfo');
+  if (qEl) qEl.textContent = fmtNum(q.used_this_month) + ' / ' + fmtNum(q.monthly_limit) +
+    ' (' + (q.pct_used == null ? '—' : q.pct_used + '%') + ') · projected ~' +
+    fmtNum(q.projected_month_end);
+  drawUsage(u);
+}
+function drawUsage(u) {
+  const s = setupCanvas($('chartUsage')); if (!s) return;
+  const { ctx, w, h } = s, rows = asArray(u, 'series');
+  ctx.fillStyle = cssVar('--on-surface-variant'); ctx.font = '12px system-ui';
+  if (!rows.length) { ctx.fillText(t('empty'), 12, 24); return; }
+  const pad = 34, cw = w - pad - 8, ch = h - 44;
+  const max = Math.max(1, ...rows.map(r => +r.metered_calls || 0));
+  const bw = Math.max(2, cw / rows.length - 3);
+  ctx.strokeStyle = cssVar('--outline-variant');
+  ctx.beginPath(); ctx.moveTo(pad, 8); ctx.lineTo(pad, 8 + ch); ctx.lineTo(pad + cw, 8 + ch); ctx.stroke();
+  ctx.fillText(String(max), 2, 16);
+  rows.forEach((r, i) => {
+    const bh = ((+r.metered_calls || 0) / max) * ch;
+    const x = pad + 2 + i * (cw / rows.length);
+    ctx.fillStyle = cssVar('--primary');
+    if (bh > 0) ctx.fillRect(x, 8 + ch - bh, bw, bh);
+    if (rows.length <= 14 || i % Math.ceil(rows.length / 10) === 0) {
+      ctx.fillStyle = cssVar('--on-surface-variant');
+      ctx.fillText(String(r.day || '').slice(5), x, h - 8);
+    }
+  });
 }
 function drawByDay(d) {
   const s = setupCanvas($('chartByDay')); if (!s) return;
@@ -560,22 +647,47 @@ function ruleConfigFields() {
     const i = el('input'); i.id = id; i.type = typeAttr || 'number'; if (val !== undefined) i.value = val;
     box.appendChild(i); return i;
   };
-  if (type === 'thresholds') { field('review_at', 'rcReview', 'number', 50); field('block_at', 'rcBlock', 'number', 80); }
-  else if (type === 'allowlist' || type === 'blocklist') {
+  const idsField = () => {
     box.appendChild(el('label', '', t('ids_list')));
     const ta = el('textarea'); ta.id = 'rcIds'; ta.rows = 4; box.appendChild(ta);
-  } else if (type === 'velocity') { field('max_checks', 'rcMax', 'number', 100); field('window_minutes', 'rcWindow', 'number', 60); }
-  else if (type === 'max_amount') { field('amount', 'rcAmount', 'number', 1000); field('currency', 'rcCurrency', 'text', 'USD'); }
-  else if (type === 'min_trust') { field('min_trust_val', 'rcTrust', 'number', 55); }
+  };
+  if (type === 'thresholds') { field('review_at', 'rcReview', 'number', 50); field('block_at', 'rcBlock', 'number', 80); }
+  else if (type === 'allowlist' || type === 'blocklist') idsField();
+  else if (type === 'counterparty_list') {
+    field('mode', 'rcMode', 'text', 'block'); idsField();
+    field('action_review', 'rcAction', 'text', 'block');
+  } else if (type === 'category_cap') {
+    field('category', 'rcCategory', 'text', 'data');
+    field('amount', 'rcAmount', 'number', 1000);
+    field('max_daily', 'rcDaily', 'number', 5000);
+    field('action_review', 'rcAction', 'text', 'block');
+  } else if (type === 'velocity') {
+    field('max_checks', 'rcMax', 'number', 100);
+    field('window_minutes', 'rcWindow', 'number', 60);
+    field('distinct_cp', 'rcDistinct', 'number', '');
+  } else if (type === 'max_amount') field('amount', 'rcAmount', 'number', 1000);
+  else if (type === 'min_trust') field('min_trust_val', 'rcTrust', 'number', 55);
 }
 function collectRuleConfig() {
   const type = $('ruleType').value, v = id => { const n = $(id); return n ? n.value.trim() : ''; };
+  const ids = () => v('rcIds').split(/[\n,]+/).map(x => x.trim()).filter(Boolean);
   if (type === 'thresholds') return { review_at: +v('rcReview'), block_at: +v('rcBlock') };
-  if (type === 'allowlist' || type === 'blocklist')
-    return { ids: v('rcIds').split(/[\n,]+/).map(s => s.trim()).filter(Boolean) };
-  if (type === 'velocity') return { max_checks: +v('rcMax'), window_minutes: +v('rcWindow') };
-  if (type === 'max_amount') return { amount: +v('rcAmount'), currency: v('rcCurrency') || 'USD' };
-  if (type === 'min_trust') return { min_trust: +v('rcTrust') };
+  if (type === 'allowlist' || type === 'blocklist') return { counterparties: ids() };
+  if (type === 'counterparty_list')
+    return { mode: v('rcMode') || 'block', counterparties: ids(), action: v('rcAction') || 'block' };
+  if (type === 'category_cap') {
+    const cfg = { category: v('rcCategory'), action: v('rcAction') || 'block' };
+    if (v('rcAmount')) cfg.max_amount = +v('rcAmount');
+    if (v('rcDaily')) cfg.max_daily_total = +v('rcDaily');
+    return cfg;
+  }
+  if (type === 'velocity') {
+    const cfg = { max_checks: +v('rcMax'), window_minutes: +v('rcWindow') || 60 };
+    if (v('rcDistinct')) cfg.max_distinct_counterparties_per_day = +v('rcDistinct');
+    return cfg;
+  }
+  if (type === 'max_amount') return { limit: +v('rcAmount') };
+  if (type === 'min_trust') return { score: +v('rcTrust') };
   return {};
 }
 async function createRule() {
@@ -627,7 +739,7 @@ async function loadTeam() {
       members.map(m => {
         const uid = m.user_id != null ? m.user_id : m.id;
         const sel = el('select'); sel.style.width = 'auto'; sel.style.margin = '0';
-        ['owner', 'admin', 'member', 'viewer'].forEach(r => {
+        ['owner', 'admin', 'analyst', 'viewer'].forEach(r => {
           const o = el('option', '', t(r)); o.value = r; if (m.role === r) o.selected = true; sel.appendChild(o);
         });
         const acts = el('div', 'row');
@@ -698,7 +810,7 @@ function renderScopeChecks() {
   const box = $('keyScopes'); if (!box || box.children.length) return;
   SCOPES.forEach(s => {
     const lab = el('label', 'check');
-    const cb = el('input'); cb.type = 'checkbox'; cb.value = s; cb.checked = s === 'risk_check';
+    const cb = el('input'); cb.type = 'checkbox'; cb.value = s; cb.checked = s === 'read' || s === 'check';
     lab.appendChild(cb); lab.appendChild(el('span', '', s)); box.appendChild(lab);
   });
 }
@@ -818,6 +930,7 @@ async function loadAlerts() {
         Array.isArray(a.events) ? a.events.join(', ') : a.events, fmtDate(a.created_at)])));
     else emptyBox(box);
   } catch (e) { errBox(box, e); }
+  loadDeliveries();
   const evBox = $('alertEvents'); if (!evBox) return;
   try {
     const d = await api('/v1/alerts/events');
@@ -983,6 +1096,32 @@ async function testCheck() {
   } catch (e) { out.textContent = e.message; }
 }
 
+async function loadDeliveries() {
+  const box = $('webhookDeliveries'); if (!box) return;
+  try {
+    const d = await api('/v1/webhooks/deliveries?limit=50');
+    const rows = asArray(d, 'deliveries');
+    clear(box);
+    if (!rows.length) { emptyBox(box); return; }
+    box.appendChild(table(['#', t('events'), t('case_status'), t('attempts'),
+      t('next_retry'), t('created'), t('actions')],
+      rows.map(r => {
+        const acts = el('span');
+        if (r.status === 'pending_retry' || r.status === 'failed') {
+          acts.appendChild(btn(t('retry'), 'outline small', async () => {
+            try {
+              await post('/v1/webhooks/deliveries/' + encodeURIComponent(r.id) + '/retry', {});
+              toast(t('done')); loadDeliveries();
+            } catch (e) { toast(t('error_prefix') + e.message, true); }
+          }));
+        }
+        return [r.id, r.event, chip(r.status || ''), r.attempts,
+          r.next_retry_at ? new Date(r.next_retry_at * 1000).toLocaleString() : '—',
+          fmtDate(r.created_at), acts];
+      })));
+  } catch (e) { errBox(box, e); }
+}
+
 /* ---------------- Status page ---------------- */
 function renderStatus(d) {
   const box = $('statusBox'); if (!box) return;
@@ -1004,6 +1143,30 @@ function renderStatus(d) {
   }
   add(t('last_updated'), new Date().toLocaleTimeString());
   box.appendChild(dl);
+  const compBox = $('statusComponents');
+  if (compBox && d && d.components) {
+    clear(compBox);
+    compBox.appendChild(table([t('components'), t('case_status')],
+      Object.keys(d.components).map(k => {
+        const c = d.components[k] || {};
+        const label = c.status === 'operational' ? t('operational') : (c.status || '—');
+        return [k, chip(label, c.status === 'operational' ? 'active' : 'pending')];
+      })));
+  }
+  const hist = $('statusHistory');
+  if (hist && d && Array.isArray(d.history_90d)) {
+    clear(hist);
+    d.history_90d.forEach(day => {
+      const bar = el('i');
+      const cov = day.coverage_pct;
+      bar.className = cov == null ? '' : (cov >= 95 ? 'ok' : 'partial');
+      bar.style.height = (cov == null ? 10 : Math.max(12, cov)) + '%';
+      bar.title = day.day + ': ' + (cov == null ? 'no data' : cov + '% heartbeat coverage');
+      hist.appendChild(bar);
+    });
+    const note = $('statusHistoryNote');
+    if (note) note.textContent = d.history_note || '';
+  }
 }
 async function pollStatus() {
   try {
@@ -1085,6 +1248,16 @@ document.addEventListener('DOMContentLoaded', () => {
     refreshMe().catch(() => { /* not logged in: auth box stays visible */ });
   }
   if ($('statusBox')) { pollStatus(); setInterval(pollStatus, 15000); }
+  if ($('liveStatus')) {
+    fetch('/api/status', { credentials: 'same-origin' })
+      .then(r => r.json()).then(d => {
+        const up = d && d.status === 'ok';
+        $('liveDot').className = 'status-dot ' + (up ? 'up' : 'down');
+        $('liveStatus').textContent = up
+          ? t('live_ok') + ' · v' + (d.version || '')
+          : t('unreachable');
+      }).catch(() => { $('liveStatus').textContent = t('unreachable'); });
+  }
   if ($('adminToken')) {
     const saved = sessionStorage.getItem('mv_admin_token');
     if (saved) { $('adminToken').value = saved; loadAdmin(); }
