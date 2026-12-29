@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: mithaq-verify
+    runtime: python
+    plan: free
+    buildCommand: echo ok
+    startCommand: python3 server.py
