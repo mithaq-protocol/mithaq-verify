@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Mithaq Verify — Admin</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header><nav class="nav">
+  <a class="logo" href="/">Mithaq <span>Verify</span></a><div class="spacer"></div>
+  <a href="/dashboard" data-i18n="dashboard">Dashboard</a>
+  <a href="/status" data-i18n="status">Status</a>
+  <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" aria-label="Theme">☾</button>
+  <button class="icon-btn" id="langBtn" onclick="toggleLang()">EN</button>
+</nav></header>
+<main>
+<h1 data-i18n="admin_title">Admin</h1>
+<div class="card">
+  <label data-i18n="admin_token">Admin token</label>
+  <div class="toolbar">
+    <div><input id="adminToken" type="password" class="ltr" autocomplete="off"
+      onkeydown="if(event.key==='Enter')loadAdmin()"></div>
+    <button class="btn" onclick="loadAdmin()" data-i18n="load">Load</button>
+    <button class="btn outline" onclick="sessionStorage.removeItem('mv_admin_token');document.getElementById('adminToken').value=''" data-i18n="logout">Clear</button>
+  </div>
+  <p class="muted" data-i18n="admin_note"></p>
+</div>
+<h2 data-i18n="stats">Statistics</h2>
+<div id="adminStats"><div class="empty">—</div></div>
+<h2 data-i18n="orgs">Organizations</h2>
+<div class="card"><div id="adminOrgs"><div class="empty">—</div></div></div>
+</main>
+<footer><span data-i18n="footer_note"></span></footer>
+<div id="toast" role="status"></div>
+<script src="/static/app.js"></script>
+</body></html>

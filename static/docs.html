@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mithaq Verify API Docs</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header><nav class="nav">
+  <a class="logo" href="/">Mithaq <span>Verify</span></a><div class="spacer"></div>
+  <a href="/" data-i18n="home">Home</a><a href="/dashboard" data-i18n="dashboard">Dashboard</a>
+  <a href="/status" data-i18n="status">Status</a><a href="/openapi.json">OpenAPI</a>
+  <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" aria-label="Theme">☾</button>
+  <button class="icon-btn" id="langBtn" onclick="toggleLang()">عربي</button>
+</nav></header>
+<main>
+<h1 data-i18n="docs_title">API Documentation</h1>
+<p>Base URL: your deployment host. Two auth modes:
+<strong>API key</strong> — <code>Authorization: Bearer YOUR_API_KEY</code> (keys are stored hashed,
+shown once, optionally limited by <em>scopes</em>: <code>risk_check, trust_score, receipts,
+webhooks, rules, cases</code>); and <strong>dashboard session cookie</strong> for account/org endpoints.
+Send <code>X-Org-Id: &lt;id&gt;</code> to select the active organization.
+Metered endpoints count against your monthly plan quota; trust-score reads are free.</p>
+
+<h2>Risk checks &amp; trust</h2>
+<h3>POST /v1/risk-check</h3>
+<p>Decide whether an agent may transact with a counterparty under a mandate.
+Your org rules (thresholds, lists, velocity, max amount, min trust) are enforced too;
+<code>review</code> decisions open a case in the review queue.</p>
+<pre><code>{
+  "agent_id": "buyer-agent-1",
+  "counterparty_id": "seller-agent-9",
+  "amount": 250, "currency": "USD",
+  "mandate": {
+    "max_amount": 500,
+    "expires_at": "2027-01-31T00:00:00Z",
+    "allowed_categories": ["data", "compute"],
+    "category": "data",
+    "min_counterparty_trust": 55
+  }
+}
+→ 200 {"decision":"allow | review | block","risk_score":0-100,
+  "counterparty":{"trust_score":0-100|null,"level":"...",
+    "evidence_events":12,"owner_verified":true},
+  "reasons":[{"code":"mandate_amount_exceeded","detail":"..."}]}</code></pre>
+<p>Hard blocks: self-deal, amount above mandate cap, expired mandate, category outside
+mandate, counterparty below mandate trust floor, blocklisted counterparty.
+Trust is evidence-only: with fewer than 3 recorded outcomes the score is
+<code>null</code> (insufficient_evidence) and uncertainty raises risk.</p>
+
+<h3>GET /v1/agents/{id}/trust-score</h3>
+<pre><code>200 {"agent_id":"seller-agent-9","trust_score":82,"level":"high",
+     "evidence_events":41,"evidence":{"deal_completed":38,"dispute_lost":1}}</code></pre>
+
+<h3>POST /v1/agents · POST /v1/agents/{id}/evidence</h3>
+<p>Register agents and record outcomes so scores can form:
+<code>deal_completed, deal_failed, dispute_won, dispute_lost, receipt_verified, fraud_confirmed</code>.</p>
+
+<h3>POST /v1/receipts · POST /v1/verify-receipt</h3>
+<pre><code>POST /v1/verify-receipt
+{"receipt": {"id": "rcpt_...", "payload": {...}, "hash": "sha256-hex"}}
+→ {"valid": true, "hash_ok": true, "stored_record": {...}}</code></pre>
+<p>A valid hash proves payload integrity, not real-world delivery.</p>
+
+<h2>Rules</h2>
+<pre><code>GET  /v1/rules
+POST /v1/rules {"type":"thresholds","name":"Strict","enabled":true,
+                "config":{"review_at":50,"block_at":80}}
+POST /v1/rules/{id}/toggle
+POST /v1/rules/{id}/delete</code></pre>
+<p>Types &amp; config: <code>thresholds {review_at, block_at}</code> ·
+<code>allowlist|blocklist {ids:[...]}</code> ·
+<code>velocity {max_checks, window_minutes}</code> ·
+<code>max_amount {amount, currency}</code> ·
+<code>min_trust {min_trust}</code>.</p>
+
+<h2>Review cases</h2>
+<pre><code>GET  /v1/cases?status=open
+→ {"cases":[{"id":1,"check_id":42,"status":"open","agent_id":"...",
+  "counterparty_id":"...","amount":250,"risk_score":58,
+  "decision":"review","reasons":[...],"notes":"","created_at":"..."}]}
+POST /v1/cases/{id}/resolve {"action":"approve | reject","notes":"..."}</code></pre>
+
+<h2>Analytics, audit &amp; export</h2>
+<pre><code>GET /v1/analytics?days=30
+→ {"totals":{"checks":0,"allow":0,"review":0,"block":0,"avg_risk":0,"amount_checked":0},
+   "by_day":[{"day":"2026-12-29","checks":0,"allow":0,"review":0,"block":0}],
+   "risk_distribution":[{"bucket":"0-20","count":0}],
+   "top_counterparties":[{"counterparty_id":"...","checks":0,"blocks":0,"avg_risk":0}]}
+GET /v1/audit → {"audit":[{"id":1,"action":"...","details":{},"created_at":"...","email":"..."}]}
+GET /v1/export?format=csv|json&amp;type=checks|cases|audit   (file download)</code></pre>
+
+<h2>Alerts &amp; integrations</h2>
+<pre><code>GET  /v1/alerts
+POST /v1/alerts {"channel":"webhook | telegram | email","target":"https://…",
+                 "events":["risk_check.block","risk_check.review","case.created"]}
+GET  /v1/alerts/events
+GET  /v1/integrations → {"recipes":[{"id":"...","name":"...","description":"...",
+                           "steps":[...],"example":"..."}],"configs":[...]}
+POST /v1/integrations {"provider":"webhook","config":{"url":"https://…"}}
+
+POST /v1/webhooks {"url":"https://your.app/hook","events":["risk_check.completed"]}
+→ {"id":1,"secret":"whsec_..."}
+Verify header X-Mithaq-Signature = HMAC-SHA256(secret, raw_body)</code></pre>
+
+<h2>Account, organizations &amp; team</h2>
+<pre><code>POST /auth/signup {"email":"...","password":"..."}   → session cookie + first API key
+POST /auth/login  ·  POST /auth/logout
+GET  /auth/me → {"email":"...","plan":"free","billing_status":"...","billing_mode":"mock",
+  "usage":{...},"orgs":[{"id":1,"name":"...","role":"owner","plan":"free"}],
+  "current_org":{"id":1,"name":"...","role":"owner","plan":"free"},
+  "onboarding":{"steps":{"create_key":true},"completed":false}}
+POST /orgs {"name":"Acme Agents"}
+GET  /orgs/{id}/members → {"members":[...],"invitations":[...]}
+POST /orgs/{id}/invite {"email":"...","role":"admin|member|viewer"}
+  → {"invite_token":"...","accept_url":"https://…/dashboard?invite=..."}
+POST /invitations/accept {"token":"..."}
+POST /orgs/{id}/members/{user_id}/role {"role":"admin"}
+POST /orgs/{id}/members/{user_id}/remove
+POST /v1/onboarding {"step":"create_key","done":true}</code></pre>
+
+<h2>API keys</h2>
+<pre><code>GET  /dashboard/keys → {"keys":[{"id":1,"name":"prod","prefix":"mv_live_ab",
+  "scopes":["risk_check"],"org_id":1,"revoked":false,"created_at":"..."}]}
+POST /dashboard/keys {"name":"prod","scopes":["risk_check","trust_score"]}
+  → {"api_key":"mv_live_..."}   (shown once)
+POST /dashboard/keys/rotate {"id":1} → {"api_key":"mv_live_..."} (old secret dies)
+POST /dashboard/keys/revoke {"id":1}</code></pre>
+
+<h2>Billing</h2>
+<p>Plans: Free $0 (100 checks/mo), Starter $49 (5,000), Growth $499 (75,000),
+Enterprise $2,500 (500,000).</p>
+<pre><code>POST /billing/checkout {"plan":"starter"} → {"url":"https://checkout.stripe.com/..."}
+GET  /billing/portal → {"url":"https://billing.stripe.com/..."}
+GET  /billing/invoices → {"invoices":[...]}</code></pre>
+<p>Until company formation and Stripe connection complete, billing runs in explicit
+<strong>mock mode</strong> and charges nothing — the dashboard and <code>/auth/me</code>
+say so (<code>billing_mode:"mock"</code>).</p>
+
+<h2>Status &amp; admin</h2>
+<pre><code>GET /api/status → {"status":"ok","version":"...","uptime_s":0,"db":"ok",
+  "billing_mode":"mock","checks_total":0,"orgs":0}     (public; see /status)
+GET  /admin/stats · GET /admin/orgs                    (header X-Admin-Token)
+POST /admin/orgs/{id}/plan {"plan":"growth"}           (header X-Admin-Token)</code></pre>
+
+<h2>Errors</h2>
+<div class="table-wrap"><table><tr><th>Code</th><th>Meaning</th></tr>
+<tr><td>400</td><td>Invalid input</td></tr>
+<tr><td>401</td><td>Missing/invalid API key, session or admin token</td></tr>
+<tr><td>402</td><td>Monthly quota or plan limit reached — upgrade</td></tr>
+<tr><td>403</td><td>Key scope or org role does not allow this</td></tr>
+<tr><td>404</td><td>Not found (or not in your organization)</td></tr>
+<tr><td>429</td><td>Per-minute rate limit for your plan</td></tr></table></div>
+
+<h2>SDKs</h2>
+<pre><code>// JavaScript
+import { MithaqVerify } from "./sdk/mithaq-verify.js";
+const mv = new MithaqVerify({ apiKey: process.env.MITHAQ_KEY });
+const r = await mv.riskCheck({ agent_id: "a", counterparty_id: "b", amount: 250 });
+if (r.decision === "block") throw new Error("Blocked by Mithaq Verify");</code></pre>
+<pre><code># Python
+import os
+from mithaq_verify import MithaqVerify
+mv = MithaqVerify(api_key=os.environ["MITHAQ_KEY"])
+r = mv.risk_check(agent_id="a", counterparty_id="b", amount=250)</code></pre>
+</main>
+<footer><span data-i18n="footer_note"></span> · <a href="/status" data-i18n="status">Status</a></footer>
+<div id="toast" role="status"></div>
+<script src="/static/app.js"></script>
+</body></html>

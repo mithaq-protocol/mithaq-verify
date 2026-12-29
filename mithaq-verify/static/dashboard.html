@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mithaq Verify Dashboard</title><link rel="stylesheet" href="/static/style.css"></head>
+<body>
+<header><nav class="nav">
+  <a class="logo" href="/">Mithaq <span>Verify</span></a>
+  <select id="orgSelect" class="org-select" style="display:none" aria-label="Organization"></select>
+  <div class="spacer"></div>
+  <a href="/" data-i18n="home">Home</a><a href="/docs" data-i18n="docs">Docs</a>
+  <a href="/status" data-i18n="status">Status</a>
+  <button class="icon-btn" id="themeBtn" onclick="toggleTheme()" aria-label="Theme">☾</button>
+  <button class="icon-btn" id="langBtn" onclick="toggleLang()">EN</button>
+  <button class="btn tonal small" id="logoutBtn" style="display:none" onclick="logout()" data-i18n="logout">Log out</button>
+</nav></header>
+<main>
+<h1 data-i18n="dash_title">Dashboard</h1>
+
+<div id="authBox" class="grid-2">
+  <div class="card"><h3 data-i18n="signup">Sign up</h3>
+    <label data-i18n="email">Email</label><input id="suEmail" type="email" autocomplete="email">
+    <label><span data-i18n="password">Password</span> (8+)</label>
+    <input id="suPass" type="password" autocomplete="new-password">
+    <button class="btn" onclick="signup()" data-i18n="create_account">Create account</button>
+    <p id="suMsg"></p></div>
+  <div class="card"><h3 data-i18n="login">Log in</h3>
+    <label data-i18n="email">Email</label><input id="liEmail" type="email" autocomplete="email">
+    <label data-i18n="password">Password</label>
+    <input id="liPass" type="password" autocomplete="current-password">
+    <button class="btn" onclick="login()" data-i18n="login">Log in</button>
+    <p id="liMsg"></p></div>
+</div>
+
+<div id="dash" style="display:none">
+  <div class="tabs" role="tablist">
+    <button class="tab" data-tab="overview" aria-selected="true" data-i18n="tab_overview">Overview</button>
+    <button class="tab" data-tab="cases" aria-selected="false" data-i18n="tab_cases">Cases</button>
+    <button class="tab" data-tab="rules" aria-selected="false" data-i18n="tab_rules">Rules</button>
+    <button class="tab" data-tab="team" aria-selected="false" data-i18n="tab_team">Team</button>
+    <button class="tab" data-tab="keys" aria-selected="false" data-i18n="tab_keys">API Keys</button>
+    <button class="tab" data-tab="integrations" aria-selected="false" data-i18n="tab_integrations">Integrations</button>
+    <button class="tab" data-tab="alerts" aria-selected="false" data-i18n="tab_alerts">Alerts</button>
+    <button class="tab" data-tab="audit" aria-selected="false" data-i18n="tab_audit">Audit</button>
+    <button class="tab" data-tab="billing" aria-selected="false" data-i18n="tab_billing">Billing</button>
+    <button class="tab" data-tab="onboarding" aria-selected="false" data-i18n="tab_onboarding">Onboarding</button>
+    <button class="tab" data-tab="test" aria-selected="false" data-i18n="tab_test">Live Test</button>
+    <button class="tab" data-tab="settings" aria-selected="false" data-i18n="tab_settings">Settings</button>
+  </div>
+
+  <!-- Overview -->
+  <section class="tab-panel active" id="panel-overview">
+    <div class="toolbar">
+      <div><label data-i18n="days">Days</label>
+        <select id="analyticsDays"><option value="7">7</option>
+        <option value="30" selected>30</option><option value="90">90</option></select></div>
+      <button class="btn outline" onclick="loadOverview()" data-i18n="refresh">Refresh</button>
+      <button class="btn outline" onclick="downloadExport('csv','checks')" data-i18n="export_csv">Export CSV</button>
+      <button class="btn outline" onclick="downloadExport('json','checks')" data-i18n="export_json">Export JSON</button>
+    </div>
+    <div class="grid" id="overviewStats"></div>
+    <div class="grid-2">
+      <div class="card"><h3 data-i18n="checks_by_day">Checks by day</h3>
+        <canvas class="chart" id="chartByDay"></canvas>
+        <div class="legend">
+          <span><i style="background:var(--allow)"></i><span data-i18n="allow">Allow</span></span>
+          <span><i style="background:var(--review)"></i><span data-i18n="review">Review</span></span>
+          <span><i style="background:var(--block)"></i><span data-i18n="block">Block</span></span>
+        </div></div>
+      <div class="card"><h3 data-i18n="decisions">Decisions</h3>
+        <canvas class="chart" id="chartDonut"></canvas></div>
+      <div class="card"><h3 data-i18n="risk_dist">Risk distribution</h3>
+        <canvas class="chart small" id="chartRisk"></canvas></div>
+      <div class="card"><h3 data-i18n="top_counterparties">Top counterparties</h3>
+        <div id="topCounterparties"></div></div>
+    </div>
+    <div class="grid">
+      <div class="card"><h3 data-i18n="plan">Plan</h3><div class="stat" id="planName">-</div>
+        <p id="billingInfo" class="muted"></p></div>
+      <div class="card"><h3 data-i18n="usage_month">Usage this month</h3>
+        <div class="stat" id="usageStat">-</div></div>
+    </div>
+  </section>
+
+  <!-- Cases -->
+  <section class="tab-panel" id="panel-cases">
+    <div class="card"><h3 data-i18n="cases_title">Review queue</h3>
+      <div class="toolbar">
+        <div><label data-i18n="case_status">Status</label>
+          <select id="caseStatus"><option value="open" data-i18n="open">Open</option>
+          <option value="approved" data-i18n="approved">Approved</option>
+          <option value="rejected" data-i18n="rejected">Rejected</option>
+          <option value="" data-i18n="all">All</option></select></div>
+        <button class="btn outline" onclick="loadCases()" data-i18n="refresh">Refresh</button>
+        <button class="btn outline" onclick="downloadExport('csv','cases')" data-i18n="export_csv">Export CSV</button>
+        <button class="btn outline" onclick="downloadExport('json','cases')" data-i18n="export_json">Export JSON</button>
+      </div>
+      <div id="casesList"></div>
+    </div>
+  </section>
+
+  <!-- Rules -->
+  <section class="tab-panel" id="panel-rules">
+    <div class="grid-2">
+      <div class="card"><h3 data-i18n="add_rule">Add rule</h3>
+        <label data-i18n="rule_type">Type</label>
+        <select id="ruleType">
+          <option value="thresholds" data-i18n="thresholds">Thresholds</option>
+          <option value="allowlist" data-i18n="allowlist">Allowlist</option>
+          <option value="blocklist" data-i18n="blocklist">Blocklist</option>
+          <option value="velocity" data-i18n="velocity">Velocity</option>
+          <option value="max_amount" data-i18n="max_amount">Max amount</option>
+          <option value="min_trust" data-i18n="min_trust">Min trust</option>
+        </select>
+        <label data-i18n="rule_name">Name</label><input id="ruleName">
+        <div id="ruleConfigFields"></div>
+        <label class="check"><input type="checkbox" id="ruleEnabled" checked>
+          <span data-i18n="enabled">Enabled</span></label>
+        <button class="btn" onclick="createRule()" data-i18n="add_rule">Add rule</button>
+      </div>
+      <div class="card"><h3 data-i18n="rules_title">Risk rules</h3><div id="rulesList"></div></div>
+    </div>
+  </section>
+
+  <!-- Team -->
+  <section class="tab-panel" id="panel-team">
+    <div class="card"><h3 data-i18n="team_title">Team members</h3><div id="teamList"></div></div>
+    <div class="grid-2">
+      <div class="card"><h3 data-i18n="invite">Invite member</h3>
+        <label data-i18n="email">Email</label><input id="inviteEmail" type="email">
+        <label data-i18n="role">Role</label>
+        <select id="inviteRole"><option value="admin" data-i18n="admin">Admin</option>
+          <option value="member" selected data-i18n="member">Member</option>
+          <option value="viewer" data-i18n="viewer">Viewer</option></select>
+        <button class="btn" onclick="inviteMember()" data-i18n="invite">Invite</button>
+        <div id="inviteOut"></div></div>
+      <div class="card"><h3 data-i18n="invitations">Pending invitations</h3>
+        <div id="invitationsList"></div>
+        <h3 data-i18n="accept_invite">Accept invitation</h3>
+        <label data-i18n="invite_token">Invitation token</label><input id="acceptToken" class="ltr">
+        <button class="btn tonal" onclick="acceptInvite()" data-i18n="accept_invite">Accept</button></div>
+    </div>
+  </section>
+
+  <!-- Keys -->
+  <section class="tab-panel" id="panel-keys">
+    <div class="card"><h3 data-i18n="keys_title">API keys</h3>
+      <p class="muted" data-i18n="keys_note"></p>
+      <div class="toolbar">
+        <div><label data-i18n="key_name">Key name</label><input id="keyName"></div>
+        <button class="btn" onclick="createKey()" data-i18n="create_key">Create key</button>
+      </div>
+      <label data-i18n="scopes">Scopes</label><div id="keyScopes" class="row"></div>
+      <div id="newKey" style="display:none;margin:14px 0"></div>
+      <div id="keysList"></div>
+    </div>
+  </section>
+
+  <!-- Integrations -->
+  <section class="tab-panel" id="panel-integrations">
+    <div class="card"><h3 data-i18n="recipes">Recipes</h3><div id="integrationsList"></div></div>
+    <div class="grid-2">
+      <div class="card"><h3 data-i18n="integrations_title">Integrations</h3>
+        <label data-i18n="provider">Provider</label><input id="integrationProvider" class="ltr">
+        <label data-i18n="config_json">Config (JSON)</label>
+        <textarea id="integrationConfig" class="ltr" rows="5" placeholder='{"url":"https://…"}'></textarea>
+        <button class="btn" onclick="saveIntegration()" data-i18n="save">Save</button></div>
+      <div class="card"><h3 data-i18n="your_configs">Your configurations</h3>
+        <div id="integrationConfigs"></div></div>
+    </div>
+  </section>
+
+  <!-- Alerts -->
+  <section class="tab-panel" id="panel-alerts">
+    <div class="grid-2">
+      <div class="card"><h3 data-i18n="add_alert">Add alert</h3>
+        <label data-i18n="channel">Channel</label>
+        <select id="alertChannel"><option value="webhook">Webhook</option>
+          <option value="telegram">Telegram</option><option value="email">Email</option></select>
+        <label data-i18n="target">Target</label><input id="alertTarget" class="ltr">
+        <label data-i18n="events">Events</label>
+        <div id="alertEventsCheck">
+          <label class="check"><input type="checkbox" value="risk_check.block" checked><span class="ltr">risk_check.block</span></label>
+          <label class="check"><input type="checkbox" value="risk_check.review" checked><span class="ltr">risk_check.review</span></label>
+          <label class="check"><input type="checkbox" value="case.created"><span class="ltr">case.created</span></label>
+          <label class="check"><input type="checkbox" value="risk_check.completed"><span class="ltr">risk_check.completed</span></label>
+        </div>
+        <button class="btn" onclick="createAlert()" data-i18n="add_alert">Add alert</button></div>
+      <div class="card"><h3 data-i18n="alerts_title">Alerts</h3><div id="alertsList"></div></div>
+    </div>
+    <div class="card"><h3 data-i18n="alert_events">Recent alert events</h3><div id="alertEvents"></div></div>
+  </section>
+
+  <!-- Audit -->
+  <section class="tab-panel" id="panel-audit">
+    <div class="card"><h3 data-i18n="audit_title">Audit log</h3>
+      <div class="toolbar">
+        <button class="btn outline" onclick="loadAudit()" data-i18n="refresh">Refresh</button>
+        <button class="btn outline" onclick="downloadExport('csv','audit')" data-i18n="export_csv">Export CSV</button>
+        <button class="btn outline" onclick="downloadExport('json','audit')" data-i18n="export_json">Export JSON</button>
+      </div>
+      <div id="auditList"></div></div>
+  </section>
+
+  <!-- Billing -->
+  <section class="tab-panel" id="panel-billing">
+    <div class="grid-2">
+      <div class="card"><h3 data-i18n="billing_title">Billing</h3><div id="accountInfo"></div></div>
+      <div class="card"><h3 data-i18n="upgrade">Upgrade</h3>
+        <select id="planSelect"><option value="starter">Starter — $49/mo</option>
+          <option value="growth">Growth — $499/mo</option>
+          <option value="enterprise">Enterprise — $2,500/mo</option></select>
+        <div class="row">
+          <button class="btn" onclick="checkout()" data-i18n="subscribe">Subscribe</button>
+          <button class="btn outline" onclick="portal()" data-i18n="portal">Billing portal</button>
+        </div>
+        <p id="billMsg"></p></div>
+    </div>
+    <div class="card"><h3 data-i18n="invoices">Invoices</h3><div id="invoicesList"></div></div>
+  </section>
+
+  <!-- Onboarding -->
+  <section class="tab-panel" id="panel-onboarding">
+    <div class="card"><h3 data-i18n="onboarding_title">Getting started</h3>
+      <p class="muted" data-i18n="onboarding_sub"></p>
+      <div id="onboardingList"></div></div>
+  </section>
+
+  <!-- Live test -->
+  <section class="tab-panel" id="panel-test">
+    <div class="card"><h3 data-i18n="test_title">Live test</h3>
+      <label data-i18n="test_key">API key</label><input id="testKey" class="ltr" placeholder="mv_live_…">
+      <label data-i18n="test_agent">agent_id</label><input id="testAgent" class="ltr" value="my-agent">
+      <label data-i18n="test_cp">counterparty_id</label><input id="testCp" class="ltr" value="seller-agent-9">
+      <label data-i18n="test_amount">Amount</label><input id="testAmt" type="number" value="250">
+      <button class="btn" onclick="testCheck()" data-i18n="run_check">Run check</button>
+      <pre id="testOut" style="display:none"></pre></div>
+  </section>
+
+  <!-- Settings -->
+  <section class="tab-panel" id="panel-settings">
+    <div class="grid-2">
+      <div class="card"><h3 data-i18n="settings_title">Settings</h3>
+        <div class="row">
+          <span data-i18n="language">Language</span>
+          <button class="icon-btn" onclick="toggleLang()">EN / عربي</button>
+          <span data-i18n="theme">Theme</span>
+          <button class="icon-btn" onclick="toggleTheme()"><span data-i18n="dark">Dark</span> / <span data-i18n="light">Light</span></button>
+        </div>
+        <h3 style="margin-top:20px" data-i18n="account">Account</h3>
+        <div id="settingsAccount"></div></div>
+      <div class="card"><h3 data-i18n="create_org">Create organization</h3>
+        <label data-i18n="org_name">Organization name</label><input id="newOrgName">
+        <button class="btn" onclick="createOrg()" data-i18n="create_org">Create</button>
+        <h3 style="margin-top:20px" data-i18n="switch_org">Switch organization</h3>
+        <div id="settingsOrgs"></div></div>
+    </div>
+  </section>
+</div>
+</main>
+<footer><span data-i18n="footer_note"></span> · <a href="/docs" data-i18n="docs">Docs</a> · <a href="/status" data-i18n="status">Status</a></footer>
+<div id="toast" role="status"></div>
+<script src="/static/app.js"></script>
+</body></html>
