@@ -1,0 +1,37 @@
+name: unzip
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract wrapper contents to root
+        run: |
+          set -e
+          cp render.yaml /tmp/render.yaml
+          rm -rf __extract
+          mkdir __extract
+          unzip -o mithaq-verify.zip -d __extract
+          if [ -f __extract/server.py ]; then
+            SRC=__extract
+          else
+            FOUND=$(find __extract -name server.py -print -quit)
+            test -n "$FOUND"
+            SRC=$(dirname "$FOUND")
+          fi
+          echo "Source: $SRC"
+          cp -a "$SRC"/. .
+          cp /tmp/render.yaml render.yaml
+          rm -rf __extract mithaq-verify.zip
+          test -f server.py
+          ls -la
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Extract mithaq-verify to root [skip ci]" || echo "No changes"
+          git push
