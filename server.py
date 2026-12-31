@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mithaq Verify SaaS v3 — Trust Check API for AI agents.
+"""Mithaq Verify SaaS v4 — Trust Check API for AI agents.
 Multi-tenant orgs, roles, risk rules v2, cases, usage analytics, alerts,
 integrations, scoped keys (enforced on every endpoint), audit, export,
 billing, webhook retries with backoff + delivery log, status page data.
@@ -18,7 +18,7 @@ from urllib.parse import urlparse, parse_qs
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-import datalayer  # noqa: E402  (DATABASE_URL -> Postgres, else SQLite)
+import datalayer, trustcore  # noqa: E402  (DATABASE_URL -> Postgres, else SQLite)
 DB_BACKEND, DB_TARGET = datalayer.BACKEND, datalayer.TARGET
 DB_PATH = Path(DB_TARGET) if DB_BACKEND == "sqlite" else None
 PORT = int(os.environ.get("PORT", "8787"))
@@ -34,7 +34,7 @@ SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASS = os.environ.get("SMTP_PASS", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER)
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 STARTED_AT = time.time()
 PLANS = {
  "free": {"price_usd":0,"monthly_checks":100,"rate_per_min":30,"webhooks":1,"seats":2,"rules":3},
@@ -93,6 +93,9 @@ CREATE TABLE IF NOT EXISTS integrations(id INTEGER PRIMARY KEY,org_id INTEGER NO
 CREATE TABLE IF NOT EXISTS invoices(id INTEGER PRIMARY KEY,org_id INTEGER NOT NULL,plan TEXT NOT NULL,amount_usd REAL NOT NULL,status TEXT NOT NULL,period TEXT NOT NULL,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS onboarding(org_id INTEGER NOT NULL,step TEXT NOT NULL,done INTEGER NOT NULL DEFAULT 0,updated_at TEXT NOT NULL,PRIMARY KEY(org_id,step));
 CREATE TABLE IF NOT EXISTS status_pings(id INTEGER PRIMARY KEY,ok INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS passports(agent_id TEXT PRIMARY KEY,org_id INTEGER,owner_id TEXT,name TEXT,capabilities TEXT NOT NULL DEFAULT '[]',model TEXT,endpoint TEXT,hash TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mandates(mandate_id TEXT PRIMARY KEY,org_id INTEGER,agent_id TEXT NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS evaluators(evaluator_id TEXT PRIMARY KEY,org_id INTEGER,name TEXT,stake REAL NOT NULL DEFAULT 0,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_usage_org_month ON usage(org_id,month);
 CREATE INDEX IF NOT EXISTS idx_evidence_agent ON evidence(agent_id);
 CREATE INDEX IF NOT EXISTS idx_checks_org_created ON checks(org_id,created_at);
@@ -340,7 +343,7 @@ def risk_check(conn,body,org_id=None):
       "agent_id":agent_id,"counterparty_id":counterparty_id,"amount":amount,
       "currency":str(body.get("currency","USD"))[:8],"category":category,
       "reasons":reasons,"rules_applied":applied,"checked_at":now_iso(),
-      "engine":"mithaq-verify/3.0 evidence-based+org-rules-v2"},None
+      "engine":"mithaq-verify/4.0 evidence-based+org-rules-v2+trustcore"},None
 
 def verify_receipt(conn,body,org_id=None):
     receipt=body.get("receipt") or body
@@ -633,7 +636,7 @@ def _zero_fill_days(rows,days,fields):
 
 # ------------------------------------------------------------------ server
 class Handler(BaseHTTPRequestHandler):
-    server_version="MithaqVerify/3.0"
+    server_version="MithaqVerify/4.0"
     def log_message(self,*a): pass
     def _headers(self,code,ctype,length,extra=None):
         self.send_response(code)
@@ -642,6 +645,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("X-Frame-Options","DENY")
         self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Permissions-Policy","camera=(), microphone=(), geolocation=(), payment=()")
+        self.send_header("X-Request-Id",secrets.token_hex(8))
+        if ctype.startswith("application/json"):
+            self.send_header("Cache-Control","no-store")
         self.send_header("Content-Security-Policy",
           "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
         for k,v in (extra or {}).items(): self.send_header(k,v)
@@ -1043,6 +1050,36 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(502,{"error":f"stripe_error:{e}"})
                 return self.send_json(200,{"url":None,"mode":"mock",
                   "note":"Mock billing: no Stripe keys configured, no real charges. Connect Stripe after company formation."})
+            if path=="/v1/passports":
+                ctx=self.require(conn,"viewer","read")
+                if not ctx: return
+                rows=[{**dict(r),"capabilities":json.loads(r["capabilities"] or "[]")} for r in conn.execute(
+                  "SELECT agent_id,owner_id,name,capabilities,model,endpoint,hash,created_at FROM passports WHERE org_id=? ORDER BY created_at DESC LIMIT 200",(ctx["org"]["id"],))]
+                return self.send_json(200,{"passports":rows})
+            m=re.match(r"^/v1/passports/([^/]+)$",path)
+            if m:
+                ctx=self.require(conn,"viewer","read")
+                if not ctx: return
+                aid=urllib.parse.unquote(m.group(1))[:128]
+                row=conn.execute("SELECT * FROM passports WHERE agent_id=?",(aid,)).fetchone()
+                if not row or row["org_id"] not in (None,ctx["org"]["id"]):
+                    return self.send_json(404,{"error":"passport_not_found"})
+                p={**dict(row),"capabilities":json.loads(row["capabilities"] or "[]")}
+                p["hash_valid"]=hmac.compare_digest(row["hash"],trustcore.passport_hash(p))
+                p["trust"]=trust_score(conn,aid)
+                return self.send_json(200,p)
+            if path=="/v1/mandates":
+                ctx=self.require(conn,"viewer","read")
+                if not ctx: return
+                rows=[json.loads(r["payload"]) for r in conn.execute(
+                  "SELECT payload FROM mandates WHERE org_id=? ORDER BY created_at DESC LIMIT 200",(ctx["org"]["id"],))]
+                return self.send_json(200,{"mandates":rows})
+            if path=="/v1/evaluators":
+                ctx=self.require(conn,"viewer","read")
+                if not ctx: return
+                rows=[dict(r) for r in conn.execute(
+                  "SELECT evaluator_id,name,stake,created_at FROM evaluators WHERE org_id=? ORDER BY created_at DESC LIMIT 200",(ctx["org"]["id"],))]
+                return self.send_json(200,{"evaluators":rows})
             m=re.match(r"^/v1/agents/([^/]+)/trust-score$",path)
             if m:
                 ctx=self.require(conn,"viewer","read")
@@ -1494,6 +1531,101 @@ class Handler(BaseHTTPRequestHandler):
                     if error: return self.send_json(error[0],{"error":error[1]})
                     self._meter(conn,ctx,path)
                     audit(conn,ctx["user"]["id"],"verify_receipt",{"valid":result["valid"]},oid); conn.commit()
+                    return self.send_json(200,result)
+                if path=="/v1/passports":
+                    agent_id=str(body.get("agent_id","")).strip()[:128]
+                    if not agent_id: return self.send_json(400,{"error":"agent_id required"})
+                    caps=body.get("capabilities") or []
+                    if not isinstance(caps,list) or len(caps)>50 or any(not isinstance(c,str) for c in caps):
+                        return self.send_json(400,{"error":"capabilities must be a list of <=50 strings"})
+                    existing=conn.execute("SELECT org_id FROM passports WHERE agent_id=?",(agent_id,)).fetchone()
+                    if existing and existing["org_id"] not in (None,oid):
+                        return self.send_json(409,{"error":"passport_owned_by_another_org"})
+                    p={"agent_id":agent_id,"owner_id":str(body.get("owner_id",""))[:128],
+                       "name":str(body.get("name",""))[:120],"capabilities":caps,
+                       "model":str(body.get("model",""))[:120],"endpoint":str(body.get("endpoint",""))[:300],
+                       "created_at":now_iso()}
+                    p["hash"]=trustcore.passport_hash(p)
+                    conn.execute("INSERT INTO passports(agent_id,org_id,owner_id,name,capabilities,model,endpoint,hash,created_at) VALUES(?,?,?,?,?,?,?,?,?) "
+                                 "ON CONFLICT(agent_id) DO UPDATE SET owner_id=excluded.owner_id,name=excluded.name,capabilities=excluded.capabilities,model=excluded.model,endpoint=excluded.endpoint,hash=excluded.hash,org_id=excluded.org_id",
+                        (agent_id,oid,p["owner_id"],p["name"],canonical_json(caps),p["model"],p["endpoint"],p["hash"],p["created_at"]))
+                    if not conn.execute("SELECT 1 FROM agents WHERE id=?",(agent_id,)).fetchone():
+                        conn.execute("INSERT INTO agents(id,owner_user_id,org_id,name,created_at) VALUES(?,?,?,?,?)",
+                                     (agent_id,ctx["user"]["id"],oid,p["name"],now_iso()))
+                    audit(conn,ctx["user"]["id"],"passport_registered",{"agent_id":agent_id},oid); conn.commit()
+                    return self.send_json(201,{**p,"trust":trust_score(conn,agent_id)})
+                if path=="/v1/mandates":
+                    agent_id=str(body.get("agent_id","")).strip()[:128]
+                    if not agent_id or not is_number(body.get("max_amount")) or body["max_amount"]<0:
+                        return self.send_json(400,{"error":"agent_id and non-negative max_amount required"})
+                    cats=body.get("allowed_categories") or []
+                    if not isinstance(cats,list) or any(not isinstance(c,str) for c in cats):
+                        return self.send_json(400,{"error":"allowed_categories must be a list of strings"})
+                    mnd={"mandate_id":str(body.get("mandate_id") or ("mnd_"+secrets.token_hex(8)))[:128],
+                         "agent_id":agent_id,"owner_id":str(body.get("owner_id",""))[:128],
+                         "max_amount":body["max_amount"],"currency":str(body.get("currency","USD"))[:8],
+                         "allowed_categories":cats,
+                         "min_counterparty_trust":body.get("min_counterparty_trust") if is_number(body.get("min_counterparty_trust")) else None,
+                         "expires_at":body.get("expires_at"),
+                         "approval_threshold":body.get("approval_threshold") if is_number(body.get("approval_threshold")) else None}
+                    existing=conn.execute("SELECT org_id FROM mandates WHERE mandate_id=?",(mnd["mandate_id"],)).fetchone()
+                    if existing and existing["org_id"] not in (None,oid):
+                        return self.send_json(409,{"error":"mandate_owned_by_another_org"})
+                    mnd["hash"]=trustcore.mandate_hash(mnd)
+                    conn.execute("INSERT OR REPLACE INTO mandates(mandate_id,org_id,agent_id,payload,hash,created_at) VALUES(?,?,?,?,?,?)",
+                        (mnd["mandate_id"],oid,agent_id,canonical_json(mnd),mnd["hash"],now_iso()))
+                    audit(conn,ctx["user"]["id"],"mandate_created",{"mandate_id":mnd["mandate_id"]},oid); conn.commit()
+                    return self.send_json(201,mnd)
+                if path=="/v1/mandates/verify":
+                    mnd=body.get("mandate")
+                    if not isinstance(mnd,dict) and body.get("mandate_id"):
+                        row=conn.execute("SELECT payload,org_id FROM mandates WHERE mandate_id=?",(str(body["mandate_id"])[:128],)).fetchone()
+                        if not row or row["org_id"] not in (None,oid):
+                            return self.send_json(404,{"error":"mandate_not_found"})
+                        mnd=json.loads(row["payload"])
+                    if not isinstance(mnd,dict):
+                        return self.send_json(400,{"error":"mandate object or mandate_id required"})
+                    cp_trust=body.get("counterparty_trust")
+                    if cp_trust is None and body.get("counterparty_id"):
+                        cp_trust=trust_score(conn,str(body["counterparty_id"])[:128])["trust_score"]
+                    valid,violations=trustcore.verify_mandate(mnd,body.get("amount"),body.get("category"),cp_trust)
+                    audit(conn,ctx["user"]["id"],"mandate_verified",{"valid":valid},oid); conn.commit()
+                    return self.send_json(200,{"valid":valid,"violations":violations,
+                        "mandate_id":mnd.get("mandate_id"),"verified_at":now_iso()})
+                if path=="/v1/receipts/chain/verify":
+                    result=trustcore.verify_chain(body.get("receipts"))
+                    audit(conn,ctx["user"]["id"],"receipt_chain_verified",{"valid":result["valid"],"length":result["length"]},oid); conn.commit()
+                    return self.send_json(200,result)
+                if path=="/v1/evaluators":
+                    eid=str(body.get("evaluator_id","")).strip()[:128]
+                    stake=body.get("stake",0)
+                    if not eid or not is_number(stake) or stake<0:
+                        return self.send_json(400,{"error":"evaluator_id and non-negative stake required"})
+                    existing=conn.execute("SELECT org_id FROM evaluators WHERE evaluator_id=?",(eid,)).fetchone()
+                    if existing and existing["org_id"] not in (None,oid):
+                        return self.send_json(409,{"error":"evaluator_owned_by_another_org"})
+                    conn.execute("INSERT INTO evaluators(evaluator_id,org_id,name,stake,created_at) VALUES(?,?,?,?,?) "
+                                 "ON CONFLICT(evaluator_id) DO UPDATE SET name=excluded.name,stake=excluded.stake,org_id=excluded.org_id",
+                        (eid,oid,str(body.get("name",""))[:120],stake,now_iso()))
+                    audit(conn,ctx["user"]["id"],"evaluator_registered",{"evaluator_id":eid},oid); conn.commit()
+                    return self.send_json(201,{"evaluator_id":eid,"name":str(body.get("name",""))[:120],"stake":stake,
+                        "note":"Stake is recorded for scoring weight only; no real funds are held."})
+                if path=="/v1/evaluators/score":
+                    result,error=trustcore.evaluator_score(body.get("votes"))
+                    if error: return self.send_json(400,{"error":error})
+                    audit(conn,ctx["user"]["id"],"evaluator_scored",{"decision":result["decision"]},oid); conn.commit()
+                    return self.send_json(200,result)
+                if path=="/v1/guarantee/quote":
+                    ts=body.get("trust_score"); ev=body.get("evidence_events",0)
+                    if ts is None and body.get("counterparty_id"):
+                        t=trust_score(conn,str(body["counterparty_id"])[:128])
+                        ts,ev=t["trust_score"],t["evidence_events"]
+                    if ts is not None and (not is_number(ts) or ts<0 or ts>100):
+                        return self.send_json(400,{"error":"trust_score must be 0-100 or null"})
+                    result,error=trustcore.guarantee_quote(body.get("amount"),ts,
+                        str(body.get("category","other")),ev if is_number(ev) else 0)
+                    if error: return self.send_json(400,{"error":error})
+                    audit(conn,ctx["user"]["id"],"guarantee_quoted",{"eligibility":result["eligibility"]},oid); conn.commit()
                     return self.send_json(200,result)
                 if path=="/v1/webhooks":
                     url=str(body.get("url",""))[:500]

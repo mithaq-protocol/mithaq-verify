@@ -476,7 +476,7 @@ class TestStatusAndLanding(unittest.TestCase):
     def test_01_status_page_data(self):
         code, d, _ = call("GET", "/api/status")
         self.assertEqual(code, 200, d)
-        self.assertEqual(d["version"], "3.0.0")
+        self.assertEqual(d["version"], "4.0.0")
         self.assertEqual(d["db_backend"], "sqlite")
         self.assertEqual(d["components"]["database"]["status"], "operational")
         self.assertEqual(d["components"]["billing"]["status"], "mock_mode")

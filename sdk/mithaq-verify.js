@@ -56,5 +56,15 @@ export class MithaqVerify {
     return this._call("GET", `/v1/webhooks/deliveries?${q}`);
   }
   retryDelivery(id) { return this._call("POST", `/v1/webhooks/deliveries/${id}/retry`, {}); }
+  // v4 trust core
+  createPassport(agent_id, opts = {}) { return this._call("POST", "/v1/passports", { agent_id, ...opts }); }
+  passport(agentId) { return this._call("GET", `/v1/passports/${encodeURIComponent(agentId)}`); }
+  passports() { return this._call("GET", "/v1/passports"); }
+  createMandate(agent_id, max_amount, opts = {}) { return this._call("POST", "/v1/mandates", { agent_id, max_amount, ...opts }); }
+  verifyMandate(amount, opts = {}) { return this._call("POST", "/v1/mandates/verify", { amount, ...opts }); }
+  verifyReceiptChain(receipts) { return this._call("POST", "/v1/receipts/chain/verify", { receipts }); }
+  registerEvaluator(evaluator_id, opts = {}) { return this._call("POST", "/v1/evaluators", { evaluator_id, ...opts }); }
+  evaluatorScore(votes) { return this._call("POST", "/v1/evaluators/score", { votes }); }
+  guaranteeQuote(amount, opts = {}) { return this._call("POST", "/v1/guarantee/quote", { amount, ...opts }); }
 }
 export default MithaqVerify;

@@ -91,3 +91,23 @@ class MithaqVerify:
     def retry_delivery(self, delivery_id):
         return self._call("POST",
                           f"/v1/webhooks/deliveries/{int(delivery_id)}/retry", {})
+
+    # --- v4 trust core ---
+    def create_passport(self, agent_id, **opts):
+        return self._call("POST", "/v1/passports", {"agent_id": agent_id, **opts})
+    def passport(self, agent_id):
+        return self._call("GET", "/v1/passports/%s" % urllib.parse.quote(agent_id, safe=""))
+    def passports(self): return self._call("GET", "/v1/passports")
+    def create_mandate(self, agent_id, max_amount, **opts):
+        return self._call("POST", "/v1/mandates", {"agent_id": agent_id, "max_amount": max_amount, **opts})
+    def verify_mandate(self, amount, mandate=None, mandate_id=None, **opts):
+        return self._call("POST", "/v1/mandates/verify",
+                          {"amount": amount, "mandate": mandate, "mandate_id": mandate_id, **opts})
+    def verify_receipt_chain(self, receipts):
+        return self._call("POST", "/v1/receipts/chain/verify", {"receipts": receipts})
+    def register_evaluator(self, evaluator_id, **opts):
+        return self._call("POST", "/v1/evaluators", {"evaluator_id": evaluator_id, **opts})
+    def evaluator_score(self, votes):
+        return self._call("POST", "/v1/evaluators/score", {"votes": votes})
+    def guarantee_quote(self, amount, **opts):
+        return self._call("POST", "/v1/guarantee/quote", {"amount": amount, **opts})
